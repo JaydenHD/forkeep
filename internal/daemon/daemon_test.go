@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -396,6 +397,27 @@ func TestEnsureStartedRejectsInvalidConfigBeforeLaunch(t *testing.T) {
 	}
 }
 
+func TestCallWithCapabilityPreservesStartupErrors(t *testing.T) {
+	_, paths := testPaths(t, "sm-cap-*")
+	if err := os.WriteFile(paths.ConfigPath, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient(paths)
+	check := func(want string) {
+		t.Helper()
+		err := client.CallWithCapability(context.Background(), "service_tier", "/v1/retry", protocol.RetryRequest{ServiceTier: "fast"}, nil)
+		var body *protocol.ErrorBody
+		if !errors.As(err, &body) || body.Code != want || len(body.NextSteps) == 0 {
+			t.Fatalf("expected %s with next steps, got %v", want, err)
+		}
+	}
+	check("invalid_config")
+	client.http.Transport = &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+		return nil, syscall.EACCES
+	}}
+	check("sandbox_access_denied")
+}
+
 func TestDoctorReportsConfiguredDriversAndWritableDirs(t *testing.T) {
 	_, paths := testPaths(t, "sm-doctor-*")
 	home := t.TempDir()
@@ -444,7 +466,7 @@ func TestDaemonServeHealthAndGracefulShutdown(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if h, err := client.Health(ctx); err != nil || h.Status != "ok" {
+			if h, err := client.Health(ctx); err != nil || h.Status != "ok" || !slices.Contains(h.Capabilities, "service_tier") {
 				t.Errorf("health failed: %+v err=%v", h, err)
 			}
 		}()

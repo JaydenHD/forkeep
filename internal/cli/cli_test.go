@@ -67,6 +67,135 @@ func TestDispatchIdleTimeout(t *testing.T) {
 	}
 }
 
+func TestServiceTierValidationAndDaemon(t *testing.T) {
+	ln, err := net.Listen("unix", cliTestPaths(t).SocketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var upgraded atomic.Bool
+	var health, posts atomic.Int32
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/health" {
+			health.Add(1)
+			if upgraded.Load() {
+				fmt.Fprint(w, `{"ok":true,"result":{"status":"ok","capabilities":["service_tier"]}}`)
+			} else {
+				fmt.Fprint(w, `{"ok":true,"result":{"status":"ok"}}`)
+			}
+			return
+		}
+		posts.Add(1)
+		fmt.Fprint(w, `{"ok":true,"result":{"dispatch_id":"disp_1"}}`)
+	})}
+	go srv.Serve(ln)
+	defer srv.Close()
+
+	checkError := func(want, hint string, args ...string) {
+		t.Helper()
+		var out, stderr bytes.Buffer
+		code := Run(append(args, "--json"), &out, &stderr)
+		var env protocol.Envelope
+		if code != 1 || stderr.Len() != 0 || json.Unmarshal(out.Bytes(), &env) != nil ||
+			env.Error == nil || env.Error.Code != want || !strings.Contains(out.String(), hint) {
+			t.Fatalf("%q: want %s, exit=%d stdout=%s stderr=%s", args, want, code, &out, &stderr)
+		}
+	}
+	checkError("invalid_argument", "flag provided but not defined", "send", "--service-tier", "fast")
+	for _, cmd := range []string{"spawn", "retry"} {
+		checkError("invalid_argument", "--service-tier cannot be empty", cmd, "--service-tier", "")
+		checkError("invalid_argument", "--service-tier cannot be empty", cmd, "--service-tier", " \t")
+		checkError("daemon_outdated", "forkeep daemon restart", cmd, "--service-tier", "fast")
+	}
+	if posts.Load() != 0 {
+		t.Fatalf("sent %d dispatches before validation", posts.Load())
+	}
+	checkSuccess := func(args ...string) {
+		t.Helper()
+		health.Store(0)
+		var out, stderr bytes.Buffer
+		if code := Run(args, &out, &stderr); code != 0 || !strings.Contains(out.String(), "dispatch=disp_1") || health.Load() != 1 {
+			t.Fatalf("%q: exit=%d health=%d stdout=%s stderr=%s", args, code, health.Load(), &out, &stderr)
+		}
+	}
+	checkSuccess("spawn")
+	checkSuccess("retry")
+	upgraded.Store(true)
+	checkSuccess("spawn", "--service-tier", "fast")
+
+	t.Setenv("FORKEEP_HOME", "/dev/null")
+	checkError("daemon_unavailable", "forkeep daemon status", "retry")
+	checkError("daemon_unavailable", "forkeep daemon status", "retry", "--service-tier", "fast")
+}
+
+func TestServiceTierCLI(t *testing.T) {
+	paths := cliTestPaths(t)
+	t.Setenv("FORKEEP_DEPTH", "")
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "fake-codex")
+	script := `#!/bin/sh
+case "$*" in
+  *app-server)
+    read -r init; echo '{"id":1,"result":{}}'
+    read -r ready; read -r list
+    echo '{"id":2,"result":{"data":[{"id":"test-model","serviceTiers":[{"id":"UltraFast"}]}]}}' ;;
+  "exec --help")
+    if [ -f old-cli ]; then echo '--model'; else echo '--service-tier <TIER>'; fi ;;
+  exec\ *)
+    cat >/dev/null
+    while [ "$#" -gt 0 ] && [ "$1" != "--service-tier" ]; do shift; done
+    printf '{"type":"item.completed","item":{"type":"agent_message","text":"tier=%s"}}\n' "$2" ;;
+  *) exit 1 ;;
+esac
+`
+	brief := filepath.Join(dir, "brief.md")
+	cfg := fmt.Sprintf(`{"agents":{"codex":{"binary":%q,"disable_mcp":false}}}`, binary)
+	for path, contents := range map[string]string{binary: script, brief: "test", paths.ConfigPath: cfg} {
+		if err := os.WriteFile(path, []byte(contents), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	startCLITestDaemon(t, paths)
+	run := func(args ...string) string {
+		t.Helper()
+		var out, stderr bytes.Buffer
+		if code := Run(args, &out, &stderr); code != 0 || stderr.Len() != 0 {
+			t.Fatalf("%q: exit=%d stdout=%s stderr=%s", args, code, &out, &stderr)
+		}
+		return out.String()
+	}
+	for _, args := range [][]string{{"models", "--agent", "codex"}, {"models", "--agent", "codex", "--query", "test-model"}} {
+		if got := run(args...); !strings.HasSuffix(got, " tiers=[UltraFast]\n") {
+			t.Errorf("model tiers: %q", got)
+		}
+	}
+	for _, cmd := range []string{"spawn", "retry"} {
+		args := []string{cmd, "--cwd", dir, "--spec-file", brief}
+		tier := "UltraFast"
+		if cmd == "spawn" {
+			args = append(args, "--agent", "codex", "--name", "coder", "--model", "test-model", "--service-tier", " UltraFAST ")
+		} else {
+			tier = "default"
+			args = append(args, "--task", "coder", "--service-tier=default")
+		}
+		if got := run(args...); !strings.HasSuffix(got, " service_tier="+tier+"\n") {
+			t.Errorf("%s: %q", cmd, got)
+		}
+		wait := run("wait", "coder", "--cwd", dir, "--budget-sec", "10", "--json")
+		if !strings.Contains(wait, `"resolved_service_tier": "`+tier+`"`) || !strings.Contains(wait, `"summary": "tier=`+tier+`"`) {
+			t.Fatalf("%s: worker arguments or wait response lost tier: %s", cmd, wait)
+		}
+	}
+	// An inherited tier must also be checked against the currently installed CLI.
+	if err := os.WriteFile(filepath.Join(dir, "old-cli"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, stderr bytes.Buffer
+	args := []string{"retry", "--cwd", dir, "--task", "coder", "--spec-file", brief, "--json"}
+	if code := Run(args, &out, &stderr); code != 1 || !strings.Contains(out.String(), `"unsupported_service_tier"`) {
+		t.Fatalf("retry on old Codex CLI: exit=%d stdout=%s stderr=%s", code, &out, &stderr)
+	}
+}
+
 func TestPrintToolEvents(t *testing.T) {
 	zero, nonzero := 0, 1
 	for _, tc := range []struct {

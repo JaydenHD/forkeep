@@ -44,6 +44,7 @@ type LaunchSpec struct {
 	Prompt          string
 	Model           string
 	Effort          string
+	ServiceTier     string
 	Sandbox         protocol.SandboxPolicy
 	ResumeSessionID string
 	WritableDirs    []string
@@ -114,6 +115,21 @@ func (out *probeOutput) Write(p []byte) (int, error) {
 func (out *probeOutput) firstLine() string {
 	line, _, _ := strings.Cut(strings.TrimSpace(out.buf.String()), "\n")
 	return strings.TrimSpace(line)
+}
+
+func (out *probeOutput) hasFlag(name string) bool {
+	for _, line := range strings.Split(out.buf.String(), "\n") {
+		if !strings.HasPrefix(strings.TrimSpace(line), "-") {
+			continue
+		}
+		for _, field := range strings.Fields(line) {
+			flag, _, _ := strings.Cut(field, "=")
+			if strings.TrimSuffix(flag, ",") == name {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // SanitizeParentEnv keeps independent workers from inheriting an agent session.

@@ -427,6 +427,96 @@ func TestWaitTeardownTimeoutHint(t *testing.T) {
 	}
 }
 
+func TestServiceTierLifecycle(t *testing.T) {
+	ctx := context.Background()
+	codex := preparingDriver{
+		fakeDriver: fakeDriver{id: "codex", script: `cat >/dev/null; echo "$FAKE_CODEX_SESSION_EVENT"`},
+		prepare:    func(driver.LaunchSpec) error { return nil },
+		built:      make(chan driver.LaunchSpec, 1),
+	}
+	eng, repo, brief := setupEngineTest(t, codex, fakeDriver{id: "claude", script: "cat >/dev/null"})
+	check := func(sp protocol.SpawnResponse, err error, kind protocol.DispatchKind, tier string) {
+		t.Helper()
+		if err != nil || sp.ResolvedServiceTier != tier {
+			t.Fatalf("expected %s tier %q: %+v, %v", kind, tier, sp, err)
+		}
+		w, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{sp.DispatchID}, BudgetSec: 10})
+		if err != nil || !w.AllSettled || len(w.Dispatches) != 1 ||
+			w.Dispatches[0].ExecStatus != protocol.ExecCompleted || w.Dispatches[0].ResolvedServiceTier != tier {
+			t.Fatalf("wait for %s tier %q: %+v, %v", kind, tier, w, err)
+		}
+		d, err := eng.store.GetDispatch(ctx, sp.DispatchID)
+		if err != nil || d.Kind != kind || d.ResolvedServiceTier != tier {
+			t.Fatalf("stored %s tier %q: %+v, %v", kind, tier, d, err)
+		}
+		if sp.AgentID == "codex" {
+			spec := <-codex.built
+			cmd, err := (driver.CodexDriver{}).BuildCommand(spec)
+			if err != nil || spec.ServiceTier != tier || slices.Contains(cmd.Args, "--service-tier") != (tier != "") ||
+				slices.Contains(cmd.Args, "resume") != (kind == protocol.DispatchFollowup) {
+				t.Fatalf("unexpected %s launch: %q, %v", kind, cmd.Args, err)
+			}
+		}
+	}
+
+	t.Setenv("FAKE_CODEX_SESSION_EVENT", `{"type":"session","id":"s1"}`)
+	for _, tier := range []string{"fast", "default"} {
+		req := protocol.SpawnRequest{Agent: "codex", Cwd: repo, SpecFile: brief, Name: tier, ServiceTier: tier}
+		sp, err := eng.Spawn(ctx, req)
+		check(sp, err, protocol.DispatchInitial, tier)
+		req.Reuse = true
+		if _, err := eng.Spawn(ctx, req); !isErrorCode(err, "unsupported_service_tier") {
+			t.Fatalf("reuse of bound session with tier %q: %v", tier, err)
+		}
+		sent, err := eng.Send(ctx, protocol.SendRequest{TaskID: sp.TaskID, BodyFile: brief})
+		check(sent, err, protocol.DispatchFollowup, "")
+		rt, err := eng.Retry(ctx, protocol.RetryRequest{TaskID: sp.TaskID, SpecFile: brief})
+		check(rt, err, protocol.DispatchRetry, tier)
+	}
+
+	t.Setenv("FAKE_CODEX_SESSION_EVENT", "")
+	req := protocol.SpawnRequest{Agent: "codex", Cwd: repo, SpecFile: brief, Name: "coder",
+		ServiceTier: "fast", Model: "test-model", Effort: "low"}
+	sp, err := eng.Spawn(ctx, req)
+	check(sp, err, protocol.DispatchInitial, "fast")
+	retry := protocol.RetryRequest{TaskID: sp.TaskID, SpecFile: brief, Agent: " Codex "}
+	rt, err := eng.Retry(ctx, retry)
+	check(rt, err, protocol.DispatchRetry, "fast")
+	if rt.ResolvedModel != "test-model" || rt.ResolvedEffort != "low" {
+		t.Fatalf("same-agent retry lost model or effort: %+v", rt)
+	}
+	retry.ServiceTier = "default"
+	rt, err = eng.Retry(ctx, retry)
+	check(rt, err, protocol.DispatchRetry, "default")
+	req.Reuse, req.ServiceTier = true, "flex"
+	rt, err = eng.Spawn(ctx, req)
+	check(rt, err, protocol.DispatchRetry, "flex")
+	if !rt.Reused || rt.TaskID != sp.TaskID {
+		t.Fatalf("expected reuse of %s, got %+v", sp.TaskID, rt)
+	}
+	rt, err = eng.Retry(ctx, protocol.RetryRequest{TaskID: sp.TaskID, SpecFile: brief, Agent: "claude"})
+	check(rt, err, protocol.DispatchRetry, "")
+	if rt.AgentID != "claude" {
+		t.Fatalf("retry did not switch agent: %+v", rt)
+	}
+}
+
+func TestServiceTierRejectedBeforeWorktreeCreation(t *testing.T) {
+	ctx := context.Background()
+	eng, repo, brief := setupEngineTest(t, fakeDriver{id: "claude"}, fakeDriver{id: "codex"})
+	req := protocol.SpawnRequest{Agent: "claude", ServiceTier: "fast", Mode: protocol.ModeEdit, Cwd: repo, SpecFile: brief, SetupCmd: "exit 1"}
+	if _, err := eng.Spawn(ctx, req); !isErrorCode(err, "unsupported_service_tier") {
+		t.Fatalf("non-Codex tier: %v", err)
+	}
+	req.Agent, req.ServiceTier = "codex", "unknown"
+	if _, err := eng.Spawn(ctx, req); !isErrorCode(err, "invalid_service_tier") {
+		t.Fatalf("unknown tier: %v", err)
+	}
+	if entries, err := os.ReadDir(eng.paths.WorktreesDir); err != nil || len(entries) != 0 {
+		t.Fatalf("unexpected worktrees: %v, %v", entries, err)
+	}
+}
+
 func TestLaunchPreparationRollbackAndInterruptSafety(t *testing.T) {
 	ctx := context.Background()
 	var worktree string

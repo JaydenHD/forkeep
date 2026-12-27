@@ -12,6 +12,57 @@ import (
 	"github.com/QuakeWang/forkeep/internal/protocol"
 )
 
+func TestDispatchServiceTier(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "state.db")
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, err := Open(path)
+	check(err)
+	legacy := protocol.Dispatch{ID: "old", TaskID: "old", ResolvedEffort: "high"}
+	check(s.CreateTaskAndDispatch(ctx, protocol.Task{ID: legacy.TaskID}, legacy, false))
+	_, err = s.db.Exec("ALTER TABLE dispatches DROP COLUMN resolved_service_tier")
+	check(err)
+	check(s.Close())
+
+	s, err = Open(path)
+	check(err)
+	task := protocol.Task{ID: "task", Status: protocol.TaskDormant, SessionAgentID: "codex", ProviderSessionID: "s1"}
+	first := protocol.Dispatch{ID: "first", TaskID: task.ID, SeqNo: 1, Kind: protocol.DispatchInitial,
+		AgentID: "codex", ProviderSessionID: "s1", ResolvedServiceTier: "fast", ExecStatus: protocol.ExecCompleted}
+	check(s.CreateTaskAndDispatch(ctx, task, first, false))
+	for _, next := range []protocol.Dispatch{
+		{ID: "send", Kind: protocol.DispatchFollowup, ProviderSessionID: "s1"},
+		{ID: "retry", Kind: protocol.DispatchRetry, ProviderSessionID: "s2", ResolvedServiceTier: "default"},
+	} {
+		next.TaskID, next.AgentID, next.ExecStatus = task.ID, "codex", protocol.ExecRunning
+		_, err = s.StartFollowupOrRetryDispatch(ctx, task.ID, next, next.Kind == protocol.DispatchRetry, false, false)
+		check(err)
+		_, err = s.SettleDispatch(ctx, next.ID, protocol.ExecCompleted, nil, nil, "", "", "")
+		check(err)
+	}
+	check(s.Close())
+
+	s, err = Open(path)
+	check(err)
+	defer s.Close()
+	for id, want := range map[string]string{"old": "", "first": "fast", "send": "", "retry": "default"} {
+		got, err := s.GetDispatch(ctx, id)
+		if err != nil || got.ResolvedServiceTier != want || (id == "old" && got.ResolvedEffort != "high") {
+			t.Errorf("dispatch %s: got %+v, %v, want tier %q", id, got, err, want)
+		}
+	}
+	for session, want := range map[string]string{"s1": "fast", "s2": "default", "missing": ""} {
+		if got, err := s.SessionServiceTier(ctx, task.ID, "codex", session); err != nil || got != want {
+			t.Errorf("session %s: got %q, %v, want %q", session, got, err, want)
+		}
+	}
+}
+
 func TestListGCArtifactCandidates(t *testing.T) {
 	ctx := context.Background()
 	s, err := Open(filepath.Join(t.TempDir(), "state.db"))

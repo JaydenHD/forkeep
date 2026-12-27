@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -32,11 +33,39 @@ func (s stubDriver) BuildCommand(driver.LaunchSpec) (driver.CommandSpec, error) 
 func (s stubDriver) ParseLine([]byte) []protocol.NormalizedEvent { return nil }
 func (s stubDriver) ResumeHint(string, string) string            { return "" }
 
+func TestResolveServiceTier(t *testing.T) {
+	for raw, want := range map[string]string{
+		"": "", "default": "default", "FAST": "fast", " PrIoRiTy ": "priority", "flex": "flex", " UltraFAST ": "UltraFast",
+	} {
+		if got, err := ResolveServiceTier(" Codex ", raw, []string{"UltraFast"}); err != nil || got != want {
+			t.Errorf("tier %q: got %q, %v, want %q", raw, got, err, want)
+		}
+	}
+	for _, tc := range []struct{ agent, tier, code string }{
+		{"codex", "two words", "invalid_service_tier"},
+		{"codex", "a\x00b", "invalid_service_tier"},
+		{"claude", "fast", "unsupported_service_tier"},
+		{"agy", "default", "unsupported_service_tier"},
+		{"cursor", "ultrafast", "unsupported_service_tier"},
+	} {
+		_, err := ResolveServiceTier(tc.agent, tc.tier, []string{tc.tier})
+		var body *protocol.ErrorBody
+		if !errors.As(err, &body) || body.Code != tc.code {
+			t.Errorf("%s tier %q: got %v, want %s", tc.agent, tc.tier, err, tc.code)
+		}
+	}
+	_, err := ResolveServiceTier("codex", "unknown", nil)
+	var body *protocol.ErrorBody
+	if !errors.As(err, &body) || body.Code != "invalid_service_tier" || !strings.Contains(strings.Join(body.NextSteps, " "), "--model") {
+		t.Errorf("expected invalid_service_tier with --model hint, got %+v", body)
+	}
+}
+
 func TestModelAndEffortResolution(t *testing.T) {
 	codex := stubDriver{
 		id: "codex",
 		models: []protocol.ModelInfo{
-			{AgentID: "codex", ID: "test-model-alpha", DisplayName: "Test-Model-Alpha", SupportedEfforts: []string{"low", "medium", "high", "xhigh", "max", "ultra"}},
+			{AgentID: "codex", ID: "test-model-alpha", DisplayName: "Test-Model-Alpha", SupportedEfforts: []string{"low", "medium", "high", "xhigh", "max", "ultra"}, SupportedServiceTiers: []string{"UltraFast"}},
 			{AgentID: "codex", ID: "test-model-beta", DisplayName: "Test-Model-Beta", SupportedEfforts: []string{"low", "medium", "high"}},
 		},
 	}
@@ -58,6 +87,9 @@ func TestModelAndEffortResolution(t *testing.T) {
 	}
 	if got.ModelID != "test-model-alpha" || got.Effort != "high" {
 		t.Fatalf("got %+v, want test-model-alpha/high", got)
+	}
+	if !slices.Equal(got.SupportedServiceTiers, []string{"UltraFast"}) {
+		t.Fatalf("resolved model lost service tiers: %+v", got)
 	}
 
 	// Agy composite display name "Test Composite High" -> test-composite-high
