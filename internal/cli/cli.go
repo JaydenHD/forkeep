@@ -21,6 +21,7 @@ import (
 	"github.com/QuakeWang/forkeep/internal/daemon"
 	"github.com/QuakeWang/forkeep/internal/protocol"
 	"github.com/QuakeWang/forkeep/internal/skill"
+	"github.com/QuakeWang/forkeep/internal/version"
 	"github.com/QuakeWang/forkeep/internal/workspace"
 )
 
@@ -44,6 +45,7 @@ Orchestration:
   close                             Close one dormant Task or archive dormant in-place (--worktree current) Tasks in bulk
 
 Operator & Daemon:
+  version, --version, -v            Print the CLI version
   ps                                List tasks, latest dispatches, and active status
   logs <dispatch_id> [-f | --raw] [--cursor N] [--limit N] [--json]
                                     Page events or stdout, or follow live events
@@ -67,22 +69,30 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	if args[0] == "-v" || args[0] == "--version" {
-		fmt.Fprintf(stdout, "forkeep %s\n", daemon.Version)
+		fmt.Fprintf(stdout, "forkeep %s\n", version.Current())
 		return 0
+	}
+	c := &command{
+		FlagSet: flag.NewFlagSet(args[0], flag.ContinueOnError),
+		args:    args[1:],
+		stdout:  stdout, stderr: stderr, encoder: json.NewEncoder(stdout),
+	}
+	c.encoder.SetEscapeHTML(false)
+	c.SetOutput(io.Discard)
+	c.BoolVar(&c.asJSON, "json", false, "output JSON")
+	if c.Name() == "version" {
+		if err := c.parseNoPositional(); err != nil {
+			return c.parseError(err)
+		}
+		v := version.Current()
+		return c.output(map[string]string{"version": v}, "forkeep %s\n", v)
 	}
 	paths, err := config.ResolvePaths()
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-	c := &command{
-		FlagSet: flag.NewFlagSet(args[0], flag.ContinueOnError),
-		args:    args[1:], client: daemon.NewClient(paths),
-		stdout: stdout, stderr: stderr, encoder: json.NewEncoder(stdout),
-	}
-	c.encoder.SetEscapeHTML(false)
-	c.SetOutput(io.Discard)
-	c.BoolVar(&c.asJSON, "json", false, "output JSON")
+	c.client = daemon.NewClient(paths)
 	switch c.Name() {
 	case "guide":
 		return c.guide()
@@ -91,7 +101,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	case "install-skill":
 		return c.installSkill()
 	case "doctor":
-		return runRPC(c, nil, c.printDoctor)
+		return c.doctor()
 	case "ps":
 		return c.ps()
 	case "models":
@@ -195,9 +205,7 @@ func runRPCWithCapability[Resp any](c *command, req any, capability string, prin
 	var resp Resp
 	path := "/v1/" + c.Name()
 	var err error
-	if req == nil {
-		err = c.client.Get(context.Background(), path, &resp)
-	} else if capability != "" {
+	if capability != "" {
 		err = c.client.CallWithCapability(context.Background(), capability, path, req, &resp)
 	} else {
 		err = c.client.Call(context.Background(), path, req, &resp)
@@ -646,7 +654,17 @@ func (c *command) parsePositionals() ([]string, error) {
 func (c *command) dispatchFlags(model, effort *string, wall *int, idle **int) {
 	c.StringVar(model, "model", "", "model id or human name")
 	c.StringVar(effort, "effort", "", "reasoning effort")
-	c.IntVar(wall, "wall-timeout", 0, "wall timeout seconds")
+	c.Func("wall-timeout", "wall timeout seconds (0 inherits the configured timeout)", func(value string) error {
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return err
+		}
+		if err := config.ValidateWallTimeoutOverride(n); err != nil {
+			return err
+		}
+		*wall = n
+		return nil
+	})
 	c.Func("idle-timeout", "idle timeout seconds (0 disables idle timeout)", func(value string) error {
 		n, err := strconv.Atoi(value)
 		if err != nil {
@@ -825,8 +843,69 @@ func (c *command) printDispatch(resp protocol.SpawnResponse) {
 	}
 }
 
+func isLegacyDaemon(h protocol.HealthCheckResponse) bool {
+	// Pre-release daemons advertised the same version as the first release.
+	return h.Version == "0.1.0" && !slices.Contains(h.Capabilities, "effective_timeouts")
+}
+
+func checkVersion(daemonVersion string, outdated bool, steps []string) (string, bool, []string) {
+	const restart = "Wait for active dispatches to finish, then run `forkeep daemon restart`."
+	cliVersion := version.Current()
+	mismatch := daemonVersion != "" && daemonVersion != cliVersion
+	if (mismatch || outdated) && !slices.Contains(steps, restart) {
+		steps = append(steps, restart)
+	}
+	return cliVersion, mismatch, steps
+}
+
+func (c *command) printVersions(daemonVersion, cliVersion string, mismatch, outdated bool) {
+	if daemonVersion == "" {
+		daemonVersion = "unknown"
+	}
+	if mismatch || outdated {
+		fmt.Fprint(c.stdout, "Warning: ")
+	}
+	fmt.Fprintf(c.stdout, "daemon_version=%s cli_version=%s version_mismatch=%t", daemonVersion, cliVersion, mismatch)
+	if outdated {
+		fmt.Fprint(c.stdout, " daemon_outdated=true")
+	}
+	fmt.Fprintln(c.stdout)
+}
+
+func (c *command) doctor() int {
+	if err := c.parseNoPositional(); err != nil {
+		return c.parseError(err)
+	}
+	ctx := context.Background()
+	var resp protocol.DoctorResponse
+	if err := c.client.Get(ctx, "/v1/doctor", &resp); err != nil {
+		return c.fail(err)
+	}
+	if resp.DaemonVersion == "" {
+		// Older daemons report their version only in /v1/health.
+		h, err := c.client.Health(ctx)
+		if err == nil && (resp.DaemonPID == 0 || h.PID == resp.DaemonPID) {
+			resp.DaemonVersion = h.Version
+			resp.DaemonOutdated = isLegacyDaemon(h) || resp.Storage == nil
+		}
+	}
+	resp.CLIVersion, resp.VersionMismatch, resp.NextSteps = checkVersion(resp.DaemonVersion, resp.DaemonOutdated, resp.NextSteps)
+	if c.asJSON {
+		return c.success(resp)
+	}
+	c.printDoctor(resp)
+	return 0
+}
+
 func (c *command) printDoctor(resp protocol.DoctorResponse) {
-	fmt.Fprintf(c.stdout, "Daemon: running (pid=%d)\nDataDir: %s\nSocket: %s\n\nAgents:\n", resp.DaemonPID, resp.DataDir, resp.SocketPath)
+	fmt.Fprintf(c.stdout, "Daemon: running (pid=%d)\n", resp.DaemonPID)
+	c.printVersions(resp.DaemonVersion, resp.CLIVersion, resp.VersionMismatch, resp.DaemonOutdated)
+	fmt.Fprintf(c.stdout, "DataDir: %s\nSocket: %s\n", resp.DataDir, resp.SocketPath)
+	if s := resp.Storage; s != nil {
+		fmt.Fprintf(c.stdout, "Storage: dormant tasks=%d, reclaimable logs=%s (dispatches=%d)\n",
+			s.DormantTasks, formatBytes(s.ReclaimableArtifactBytes), s.ReclaimableArtifactDispatches)
+	}
+	fmt.Fprintln(c.stdout, "\nAgents:")
 	for _, a := range resp.Agents {
 		if a.Installed {
 			fmt.Fprintf(c.stdout, "  %-8s OK       %s (%s)", a.AgentID, a.Version, a.Binary)
@@ -850,6 +929,7 @@ func (c *command) printDoctor(resp protocol.DoctorResponse) {
 		}
 		fmt.Fprintln(c.stdout)
 	}
+	c.printNextSteps(resp.NextSteps)
 }
 
 func (c *command) printModels(resp protocol.ModelsResponse) {
@@ -910,7 +990,11 @@ func (c *command) printWait(resp protocol.WaitResponse) {
 			fmt.Fprintf(c.stdout, "  resume: %s\n", d.ResumeCommand)
 		}
 	}
-	for _, step := range resp.NextSteps {
+	c.printNextSteps(resp.NextSteps)
+}
+
+func (c *command) printNextSteps(steps []string) {
+	for _, step := range steps {
 		fmt.Fprintf(c.stdout, "Next: %s\n", step)
 	}
 }
@@ -1005,10 +1089,29 @@ func (c *command) daemon(paths config.Paths) int {
 	case "status":
 		h, err := c.client.Health(ctx)
 		if err != nil {
-			return c.output(map[string]any{"running": false, "socket": paths.SocketPath}, "forkeepd: stopped (socket %s)\n", paths.SocketPath)
+			cliVersion := version.Current()
+			return c.output(map[string]any{"running": false, "socket": paths.SocketPath, "cli_version": cliVersion},
+				"forkeepd: stopped (socket %s) cli_version=%s\n", paths.SocketPath, cliVersion)
 		}
-		return c.output(map[string]any{"running": true, "health": h, "socket": paths.SocketPath}, "forkeepd: running (pid=%d, version=%s, uptime=%ds, active=%d)\n",
-			h.PID, h.Version, h.UptimeSec, h.Active)
+		outdated := isLegacyDaemon(h)
+		cliVersion, mismatch, steps := checkVersion(h.Version, outdated, nil)
+		if c.asJSON {
+			result := map[string]any{
+				"running": true, "health": h, "socket": paths.SocketPath,
+				"daemon_version": h.Version, "cli_version": cliVersion, "version_mismatch": mismatch,
+			}
+			if outdated {
+				result["daemon_outdated"] = true
+			}
+			if len(steps) > 0 {
+				result["next_steps"] = steps
+			}
+			return c.success(result)
+		}
+		fmt.Fprintf(c.stdout, "forkeepd: running (pid=%d, uptime=%ds, active=%d)\n", h.PID, h.UptimeSec, h.Active)
+		c.printVersions(h.Version, cliVersion, mismatch, outdated)
+		c.printNextSteps(steps)
+		return 0
 	case "stop":
 		wasRunning, err := c.stopDaemon(ctx, paths, *force)
 		if err != nil {

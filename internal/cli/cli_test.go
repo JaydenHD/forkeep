@@ -22,13 +22,26 @@ import (
 	"github.com/QuakeWang/forkeep/internal/protocol"
 	"github.com/QuakeWang/forkeep/internal/skill"
 	"github.com/QuakeWang/forkeep/internal/store"
+	"github.com/QuakeWang/forkeep/internal/version"
 	"github.com/QuakeWang/forkeep/internal/workspace"
 )
 
-func TestDispatchIdleTimeout(t *testing.T) {
+func TestDispatchTimeouts(t *testing.T) {
+	t.Setenv("FORKEEP_HOME", "/dev/null")
+	t.Setenv("FORKEEP_SOCK", "")
 	for _, cmd := range []string{"spawn", "send", "retry"} {
-		for _, value := range []string{"", "0", "10", "600"} {
-			c := command{FlagSet: flag.NewFlagSet(cmd, flag.ContinueOnError)}
+		for _, tc := range []struct {
+			args       []string
+			idle, wall string
+		}{
+			{nil, "", ""},
+			{[]string{"--idle-timeout", "0"}, "0", ""},
+			{[]string{"--idle-timeout", "10"}, "10", ""},
+			{[]string{"--wall-timeout", "0"}, "", ""},
+			{[]string{"--wall-timeout", "1"}, "", "1"},
+			{[]string{"--idle-timeout", "600", "--wall-timeout", "600"}, "600", "600"},
+		} {
+			c := command{FlagSet: flag.NewFlagSet(cmd, flag.ContinueOnError), args: tc.args}
 			var req any
 			switch cmd {
 			case "spawn":
@@ -44,20 +57,21 @@ func TestDispatchIdleTimeout(t *testing.T) {
 				c.dispatchFlags(&r.Model, &r.Effort, &r.WallTimeoutSec, &r.IdleTimeoutSec)
 				req = r
 			}
-			if value != "" {
-				c.args = []string{"--idle-timeout", value}
-			}
 			if err := c.parseNoPositional(); err != nil {
 				t.Fatal(err)
 			}
 			raw, err := json.Marshal(req)
 			var body map[string]json.RawMessage
-			if err != nil || json.Unmarshal(raw, &body) != nil || string(body["idle_timeout_sec"]) != value {
+			if err != nil || json.Unmarshal(raw, &body) != nil ||
+				string(body["idle_timeout_sec"]) != tc.idle || string(body["wall_timeout_sec"]) != tc.wall {
 				t.Fatalf("%s %v: unexpected payload %s, %v", cmd, c.args, raw, err)
 			}
 		}
-		for _, value := range []string{"-1", "1", "9", "abc"} {
-			args := []string{cmd, "--json", "--idle-timeout", value}
+		for _, flags := range [][]string{
+			{"--idle-timeout", "-1"}, {"--idle-timeout", "1"}, {"--idle-timeout", "9"}, {"--idle-timeout", "abc"},
+			{"--wall-timeout", "-1"}, {"--wall-timeout", "9223372037"}, {"--wall-timeout", "abc"},
+		} {
+			args := append([]string{cmd, "--json"}, flags...)
 			var out, stderr bytes.Buffer
 			code := Run(args, &out, &stderr)
 			if code != 1 || !strings.Contains(out.String(), `"invalid_argument"`) {
@@ -253,6 +267,122 @@ func TestPrintToolEvents(t *testing.T) {
 	}
 }
 
+func TestVersion(t *testing.T) {
+	t.Setenv("HOME", "")
+	t.Setenv("FORKEEP_HOME", "")
+	for _, arg := range []string{"version", "--version", "-v"} {
+		var out, stderr bytes.Buffer
+		if code := Run([]string{arg}, &out, &stderr); code != 0 || out.String() != "forkeep "+version.Current()+"\n" || stderr.Len() != 0 {
+			t.Errorf("%s: exit=%d stdout=%q stderr=%q", arg, code, &out, &stderr)
+		}
+	}
+	var out, stderr bytes.Buffer
+	var env protocol.Envelope
+	var result map[string]string
+	if code := Run([]string{"version", "--json"}, &out, &stderr); code != 0 || stderr.Len() != 0 ||
+		json.Unmarshal(out.Bytes(), &env) != nil || !env.OK || json.Unmarshal(env.Result, &result) != nil || result["version"] != version.Current() {
+		t.Fatalf("version --json: exit=%d stdout=%s stderr=%s", code, &out, &stderr)
+	}
+}
+
+func TestVersionDiagnostics(t *testing.T) {
+	original := version.Version
+	version.Version = "0.1.0"
+	t.Cleanup(func() { version.Version = original })
+	const restart = "Wait for active dispatches to finish, then run `forkeep daemon restart`."
+	current := version.Current()
+	modern := []string{"service_tier", "effective_timeouts"}
+	legacy := []string{"service_tier"}
+	for _, tc := range []struct {
+		name, doctorVersion, healthVersion string
+		healthPID                          int
+		capabilities                       []string
+		wantDoctorVersion                  string
+		doctorOutdated, statusOutdated     bool
+	}{
+		{"mismatch", "0.0.9", "0.0.9", 42, modern, "0.0.9", false, false},
+		{"match", current, current, 42, modern, current, false, false},
+		{"legacy", "", "0.0.9", 42, legacy, "0.0.9", true, false},
+		{"legacy same version", "", current, 42, legacy, current, true, true},
+		{"different PID", "", current, 99, legacy, "", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			paths := cliTestPaths(t)
+			ln, err := net.Listen("unix", paths.SocketPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mux := http.NewServeMux()
+			mux.HandleFunc("/v1/health", func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": protocol.HealthCheckResponse{
+					Status: "ok", PID: tc.healthPID, Version: tc.healthVersion, Capabilities: tc.capabilities,
+				}})
+			})
+			mux.HandleFunc("/v1/doctor", func(w http.ResponseWriter, r *http.Request) {
+				resp := protocol.DoctorResponse{DaemonRunning: true, DaemonPID: 42, DaemonVersion: tc.doctorVersion}
+				if tc.doctorVersion != "" {
+					resp.Storage = &protocol.DoctorStorageSummary{DormantTasks: 20, ReclaimableArtifactDispatches: 2, ReclaimableArtifactBytes: 50 << 20}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": resp})
+			})
+			srv := &http.Server{Handler: mux}
+			go srv.Serve(ln)
+			defer srv.Close()
+
+			run := func(args ...string) string {
+				t.Helper()
+				var out, stderr bytes.Buffer
+				if code := Run(args, &out, &stderr); code != 0 || stderr.Len() != 0 {
+					t.Fatalf("%v: exit=%d stdout=%s stderr=%s", args, code, &out, &stderr)
+				}
+				return out.String()
+			}
+			for _, args := range [][]string{{"doctor"}, {"daemon", "status"}} {
+				wantVer, outdated := tc.healthVersion, tc.statusOutdated
+				if args[0] == "doctor" {
+					wantVer, outdated = tc.wantDoctorVersion, tc.doctorOutdated
+				}
+				mismatch := wantVer != "" && wantVer != current
+				wantWarnings := 0
+				if mismatch || outdated {
+					wantWarnings = 1
+				}
+				raw := run(append(args, "--json")...)
+				var env protocol.Envelope
+				var res protocol.DoctorResponse
+				if json.Unmarshal([]byte(raw), &env) != nil || !env.OK || json.Unmarshal(env.Result, &res) != nil ||
+					res.DaemonVersion != wantVer || res.CLIVersion != current || res.VersionMismatch != mismatch ||
+					!strings.Contains(raw, `"version_mismatch"`) || strings.Contains(raw, `"daemon_outdated"`) != outdated ||
+					res.DaemonOutdated != outdated ||
+					strings.Count(strings.Join(res.NextSteps, "\n"), restart) != wantWarnings {
+					t.Fatalf("%v: unexpected JSON: %s", args, raw)
+				}
+				out := run(args...)
+				if strings.Count(out, "Warning:") != wantWarnings || strings.Count(out, restart) != wantWarnings ||
+					!strings.Contains(out, fmt.Sprintf("version_mismatch=%t", mismatch)) || strings.Contains(out, "daemon_outdated=true") != outdated {
+					t.Errorf("%v: unexpected text: %s", args, out)
+				}
+			}
+		})
+	}
+}
+
+func TestDaemonStatusStopped(t *testing.T) {
+	paths := cliTestPaths(t)
+	var out, stderr bytes.Buffer
+	var env protocol.Envelope
+	var result struct {
+		Running bool   `json:"running"`
+		Socket  string `json:"socket"`
+		protocol.DoctorResponse
+	}
+	if code := Run([]string{"daemon", "status", "--json"}, &out, &stderr); code != 0 || json.Unmarshal(out.Bytes(), &env) != nil ||
+		!env.OK || json.Unmarshal(env.Result, &result) != nil || result.Running || result.Socket != paths.SocketPath ||
+		result.CLIVersion != version.Current() || result.VersionMismatch || len(result.NextSteps) != 0 {
+		t.Fatalf("status: exit=%d stdout=%s stderr=%s", code, &out, &stderr)
+	}
+}
+
 func TestPrintDoctorPolicy(t *testing.T) {
 	var out bytes.Buffer
 	c := command{stdout: &out}
@@ -268,6 +398,7 @@ func TestPrintDoctorPolicy(t *testing.T) {
 func TestCLISubcommandHelpAndInstallSkillProtection(t *testing.T) {
 	// Every subcommand --help / -h must print usage to stdout and exit 0.
 	for _, args := range [][]string{
+		{"version", "--help"},
 		{"spawn", "--help"},
 		{"wait", "-h"},
 		{"send", "--help"},

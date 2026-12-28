@@ -1,16 +1,124 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/QuakeWang/forkeep/internal/protocol"
 )
+
+func openV1(t *testing.T, path string) *Store {
+	t.Helper()
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var version int
+	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 1 {
+		t.Fatalf("user_version = %d, %v, want 1", version, err)
+	}
+	var journal string
+	if err := s.db.QueryRow("PRAGMA journal_mode").Scan(&journal); err != nil || journal != "wal" {
+		t.Fatalf("journal_mode = %q, %v, want wal", journal, err)
+	}
+	return s
+}
+
+func TestOpenSchemaVersion(t *testing.T) {
+	ctx := context.Background()
+	// Verify v0 -> v1 migration both with and without resolved_service_tier, keeping legacy timeouts NULL.
+	for _, tier := range []string{"", "fast"} {
+		path := filepath.Join(t.TempDir(), "state.db")
+		s := openV1(t, path)
+		legacy := protocol.Dispatch{ID: "old", TaskID: "task", ResolvedServiceTier: tier}
+		if err := s.CreateTaskAndDispatch(ctx, protocol.Task{ID: legacy.TaskID}, legacy, false); err != nil {
+			t.Fatal(err)
+		}
+		ddl := `PRAGMA journal_mode = DELETE;
+			ALTER TABLE dispatches DROP COLUMN effective_wall_timeout_sec;
+			ALTER TABLE dispatches DROP COLUMN effective_idle_timeout_sec;
+			PRAGMA user_version = 0;`
+		if tier == "" {
+			ddl += "ALTER TABLE dispatches DROP COLUMN resolved_service_tier;"
+		}
+		if _, err := s.db.Exec(ddl); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		upgraded := openV1(t, path)
+		got, err := upgraded.GetDispatch(ctx, legacy.ID)
+		if err != nil || got.ResolvedServiceTier != tier || got.EffectiveWallTimeoutSec != nil || got.EffectiveIdleTimeoutSec != nil {
+			t.Fatalf("tier=%q legacy dispatch = %+v, %v", tier, got, err)
+		}
+		// Reject user_version = 2 without mutating DB header or creating WAL sidecars.
+		if _, err := upgraded.db.Exec("PRAGMA journal_mode = DELETE; PRAGMA user_version = 2"); err != nil {
+			t.Fatal(err)
+		}
+		if err := upgraded.Close(); err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const want = "incompatible state database schema version 2 (supported: 1); upgrade forkeep"
+		if s, err := Open(path); s != nil || err == nil || err.Error() != want {
+			t.Fatalf("opening future schema = %v, %v", s, err)
+		}
+		if after, err := os.ReadFile(path); err != nil || !bytes.Equal(before, after) {
+			t.Fatalf("future database changed: %v", err)
+		}
+		if _, err := os.Stat(path + "-wal"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unexpected -wal file: %v", err)
+		}
+	}
+
+	// Reject future schema with pending WAL (including URI-sensitive '#' path) without checkpointing.
+	source := filepath.Join(t.TempDir(), "source.db")
+	db, err := sql.Open("sqlite", source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("PRAGMA journal_mode = WAL; PRAGMA user_version = 2"); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), "home#dir")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "state.db")
+	before := make(map[string][]byte, 2)
+	for _, suffix := range []string{"", "-wal"} {
+		data, err := os.ReadFile(source + suffix)
+		if err != nil || len(data) == 0 {
+			t.Fatalf("reading %s: %d bytes, %v", source+suffix, len(data), err)
+		}
+		before[suffix] = data
+		if err := os.WriteFile(path+suffix, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s, err := Open(path); s != nil || err == nil || !strings.Contains(err.Error(), "schema version 2") {
+		t.Fatalf("opening future WAL schema = %v, %v", s, err)
+	}
+	for _, suffix := range []string{"", "-wal"} {
+		if after, err := os.ReadFile(path + suffix); err != nil || !bytes.Equal(before[suffix], after) {
+			t.Fatalf("future %s changed: %v", suffix, err)
+		}
+	}
+}
 
 func TestDispatchServiceTier(t *testing.T) {
 	ctx := context.Background()
@@ -59,6 +167,65 @@ func TestDispatchServiceTier(t *testing.T) {
 	for session, want := range map[string]string{"s1": "fast", "s2": "default", "missing": ""} {
 		if got, err := s.SessionServiceTier(ctx, task.ID, "codex", session); err != nil || got != want {
 			t.Errorf("session %s: got %q, %v, want %q", session, got, err, want)
+		}
+	}
+}
+
+func TestListGCTargetTasksSharedPaths(t *testing.T) {
+	ctx := context.Background()
+	s := newDispatchStore(t)
+	dir, target, busy := t.TempDir(), t.TempDir(), t.TempDir()
+	parent := t.TempDir()
+	link := filepath.Join(parent, "alias")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	tasks := []protocol.Task{
+		{ID: "owner", WorktreePath: dir, Placement: protocol.PlacementNewWorktree, Status: protocol.TaskDormant, UpdatedAt: 1},
+		{ID: "alias-owner", WorktreePath: target, Placement: protocol.PlacementNewWorktree, Status: protocol.TaskClosed, UpdatedAt: 3},
+		{ID: "reuse", WorktreePath: dir + "/", Placement: protocol.PlacementCurrent, Status: protocol.TaskDormant, UpdatedAt: 10},
+		{ID: "alias", WorktreePath: link, Placement: protocol.PlacementCurrent, Status: protocol.TaskClosed, UpdatedAt: 20},
+		{ID: "nested", WorktreePath: filepath.Join(dir, "child"), Placement: protocol.PlacementCurrent, Status: protocol.TaskRunning, UpdatedAt: 30},
+		{ID: "busy-owner", WorktreePath: busy, Placement: protocol.PlacementNewWorktree, Status: protocol.TaskDormant, UpdatedAt: 1},
+		{ID: "running", WorktreePath: busy, Placement: protocol.PlacementCurrent, Status: protocol.TaskRunning, UpdatedAt: 2},
+	}
+	wantAt10 := []string{"owner"}
+	caseDir, variant := filepath.Join(parent, "Worktree"), filepath.Join(parent, "worktree")
+	if err := os.Mkdir(caseDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(variant); err == nil {
+		tasks = append(tasks,
+			protocol.Task{ID: "case-owner", WorktreePath: caseDir, Placement: protocol.PlacementNewWorktree, Status: protocol.TaskDormant, UpdatedAt: 2},
+			protocol.Task{ID: "case-reuse", WorktreePath: variant, Placement: protocol.PlacementCurrent, Status: protocol.TaskDormant, UpdatedAt: 10},
+		)
+		wantAt10 = append(wantAt10, "case-owner")
+	} else if !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	for _, task := range tasks {
+		if err := s.CreateTaskAndDispatch(ctx, task, protocol.Dispatch{ID: "disp_" + task.ID, TaskID: task.ID}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		cutoff int64
+		want   []string
+	}{
+		{9, nil},
+		{10, wantAt10},
+		{20, append(wantAt10, "alias-owner")},
+	} {
+		got, err := s.ListGCTargetTasks(ctx, tc.cutoff)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, task := range got {
+			ids = append(ids, task.ID)
+		}
+		if !slices.Equal(ids, tc.want) {
+			t.Errorf("cutoff %d: targets %v, want %v", tc.cutoff, ids, tc.want)
 		}
 	}
 }

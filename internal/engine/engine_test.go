@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"github.com/QuakeWang/forkeep/internal/protocol"
 	"github.com/QuakeWang/forkeep/internal/store"
 	"github.com/QuakeWang/forkeep/internal/supervisor"
+	"github.com/QuakeWang/forkeep/internal/version"
 	"github.com/QuakeWang/forkeep/internal/workspace"
 )
 
@@ -196,6 +198,64 @@ func TestResolveIdleTimeout(t *testing.T) {
 	}
 }
 
+func TestEffectiveDispatchTimeouts(t *testing.T) {
+	ctx := context.Background()
+	zero, override := 0, 300
+	for _, tc := range []struct {
+		name, effort       string
+		idle               *int
+		wall               int
+		wantWall, wantIdle string
+	}{
+		{"default", "high", nil, 0, "2400", "300"},
+		{"persistent", "persistent", nil, 0, "2400", "900"},
+		{"override", "persistent", &override, 600, "600", "300"},
+		{"disabled", "persistent", &zero, 0, "2400", "0"},
+		{"legacy", "", nil, 0, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng, repo, brief := setupEngineTest(t, fakeDriver{id: "fake", script: "cat >/dev/null"})
+			id := "disp_task_legacy"
+			if tc.name == "legacy" {
+				seedDormantTask(t, eng, protocol.Task{ID: "task_legacy"})
+			} else {
+				sp, err := eng.Spawn(ctx, protocol.SpawnRequest{
+					Agent: "fake", Cwd: repo, SpecFile: brief, Effort: tc.effort,
+					WallTimeoutSec: tc.wall, IdleTimeoutSec: tc.idle,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				id = sp.DispatchID
+			}
+			check := func(item any) {
+				t.Helper()
+				raw, err := json.Marshal(item)
+				var fields map[string]json.RawMessage
+				if err != nil || json.Unmarshal(raw, &fields) != nil ||
+					string(fields["effective_wall_timeout_sec"]) != tc.wantWall || string(fields["effective_idle_timeout_sec"]) != tc.wantIdle {
+					t.Fatalf("unexpected timeouts in %T: %s, %v", item, raw, err)
+				}
+			}
+			d, err := eng.store.GetDispatch(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(d)
+			w, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{id}, BudgetSec: 5})
+			if err != nil || !w.AllSettled || len(w.Dispatches) != 1 || w.Dispatches[0].ExecStatus != protocol.ExecCompleted {
+				t.Fatalf("wait: %+v, %v", w, err)
+			}
+			check(w.Dispatches[0])
+			ps, err := eng.PS(ctx, "", false, false, 0)
+			if err != nil || len(ps.Tasks) != 1 || ps.Tasks[0].LatestDispatch == nil {
+				t.Fatalf("ps: %+v, %v", ps, err)
+			}
+			check(ps.Tasks[0].LatestDispatch)
+		})
+	}
+}
+
 func TestDispatchIdleTimeout(t *testing.T) {
 	const script = `echo '{"type":"session","id":"live"}'
 		if ! grep -q fast-seed; then sleep 2; fi
@@ -261,36 +321,65 @@ func TestDispatchIdleTimeout(t *testing.T) {
 	}
 }
 
-func TestInvalidIdleTimeoutBeforeSideEffects(t *testing.T) {
+func TestInvalidTimeoutBeforeSideEffects(t *testing.T) {
 	ctx := context.Background()
 	eng, repo, brief := setupEngineTest(t, fakeDriver{id: "fake", script: `cat >/dev/null; echo '{"type":"session","id":"live"}'; exec sleep 30`})
-	req := protocol.SpawnRequest{Agent: "fake", Cwd: repo, SpecFile: brief, Name: "coder"}
-	sp, err := eng.Spawn(ctx, req)
+	sp, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "fake", Cwd: repo, SpecFile: brief, Name: "coder"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer eng.Stop(ctx, protocol.StopRequest{DispatchID: sp.DispatchID})
 	waitBound(t, eng, sp.TaskID)
-	for _, sec := range []int{-1, 5} {
-		req.Reuse, req.IdleTimeoutSec = true, &sec
-		if _, err := eng.Spawn(ctx, req); !isErrorCode(err, "invalid_argument") {
-			t.Fatalf("reuse: %v", err)
-		}
-		if _, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "fake", Cwd: repo, SpecFile: brief, Mode: protocol.ModeEdit, IdleTimeoutSec: &sec}); !isErrorCode(err, "invalid_argument") {
-			t.Fatalf("spawn: %v", err)
-		}
-		if _, err := eng.Retry(ctx, protocol.RetryRequest{TaskID: sp.TaskID, SpecFile: brief, IdleTimeoutSec: &sec}); !isErrorCode(err, "invalid_argument") {
-			t.Fatalf("retry: %v", err)
-		}
-		if _, err := eng.Send(ctx, protocol.SendRequest{TaskID: sp.TaskID, BodyFile: brief, Interrupt: true, IdleTimeoutSec: &sec}); !isErrorCode(err, "invalid_argument") {
-			t.Fatalf("send: %v", err)
-		}
+
+	original, err := eng.store.GetDispatch(ctx, sp.DispatchID)
+	if err != nil || original.PID <= 0 {
+		t.Fatalf("original dispatch: %+v, %v", original, err)
+	}
+	idle := 5
+	for _, tc := range []struct {
+		name string
+		wall int64
+		idle *int
+	}{
+		{"negative wall", -1, nil},
+		{"overflow wall", 9223372037, nil},
+		{"short idle", 0, &idle},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wall := int(tc.wall)
+			if int64(wall) != tc.wall {
+				t.Skip("timeout exceeds platform int range")
+			}
+			check := func(op string, err error) {
+				t.Helper()
+				if !isErrorCode(err, "invalid_argument") {
+					t.Errorf("%s: expected invalid_argument, got %v", op, err)
+				}
+			}
+			_, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "fake", Cwd: repo, SpecFile: brief,
+				Name: "coder", Reuse: true, WallTimeoutSec: wall, IdleTimeoutSec: tc.idle})
+			check("spawn --reuse", err)
+			_, err = eng.Spawn(ctx, protocol.SpawnRequest{Agent: "fake", Cwd: repo, SpecFile: brief,
+				Mode: protocol.ModeEdit, WallTimeoutSec: wall, IdleTimeoutSec: tc.idle})
+			check("spawn --mode edit", err)
+			_, err = eng.Retry(ctx, protocol.RetryRequest{TaskID: sp.TaskID, SpecFile: brief,
+				WallTimeoutSec: wall, IdleTimeoutSec: tc.idle})
+			check("retry", err)
+			_, err = eng.Send(ctx, protocol.SendRequest{TaskID: sp.TaskID, BodyFile: brief,
+				Interrupt: true, WallTimeoutSec: wall, IdleTimeoutSec: tc.idle})
+			check("send --interrupt", err)
+		})
 	}
 	if entries, err := os.ReadDir(eng.paths.WorktreesDir); err != nil || len(entries) != 0 {
-		t.Fatalf("unexpected worktrees: %v, %v", entries, err)
+		t.Errorf("unexpected worktrees: %v, %v", entries, err)
+	}
+	task, err := eng.store.GetTask(ctx, sp.TaskID)
+	if err != nil || task.Status != protocol.TaskRunning || task.ActiveDispatchID != sp.DispatchID {
+		t.Errorf("active task changed: %+v, %v", task, err)
 	}
 	d, err := eng.store.LatestDispatch(ctx, sp.TaskID)
-	if err != nil || d.ID != sp.DispatchID || d.ExecStatus != protocol.ExecRunning || d.PID <= 0 || syscall.Kill(d.PID, 0) != nil {
+	if err != nil || d.ID != sp.DispatchID || d.ExecStatus != protocol.ExecRunning ||
+		d.PID != original.PID || syscall.Kill(original.PID, 0) != nil {
 		t.Fatalf("original dispatch interrupted: %+v, %v", d, err)
 	}
 }
@@ -359,7 +448,7 @@ echo '{"type":"msg","text":"late event","ts":120}'`
 		}
 		logs, unsub := eng.SubscribeLogs(d.ID)
 		t.Cleanup(unsub)
-		eng.launchBackground(fakeDriver{id: "fake", script: script}, task, d, driver.LaunchSpec{}, 10, nil)
+		eng.launchBackground(fakeDriver{id: "fake", script: script}, task, d, driver.LaunchSpec{}, 10*time.Second, 5*time.Minute, false, 0)
 		// Wait for both events to reach OnEvent before taking the stop snapshot.
 		for range 2 {
 			select {
@@ -1359,7 +1448,7 @@ func TestCumulativeUsageMissingBaselineOnCrash(t *testing.T) {
 	if err := eng.store.CreateTaskAndDispatch(ctx, task, d, false); err != nil {
 		t.Fatal(err)
 	}
-	eng.launchBackground(drv, task, d, driver.LaunchSpec{}, 5, nil)
+	eng.launchBackground(drv, task, d, driver.LaunchSpec{}, 5*time.Second, 5*time.Minute, false, 0)
 	w, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{d.ID}, BudgetSec: 5})
 	if err != nil || !w.AllSettled || len(w.Dispatches) != 1 || w.Dispatches[0].ExecStatus != protocol.ExecCrashed {
 		t.Fatalf("wait: %+v, %v", w, err)
@@ -1823,6 +1912,52 @@ func TestRepoRootCancellationAndDeletedWorkspace(t *testing.T) {
 	}
 }
 
+func TestDoctorStorageSummary(t *testing.T) {
+	ctx := context.Background()
+	eng, _, _ := setupEngineTest(t)
+	eng.cfg.WorktreeTTLHours = 1
+	const threshold = 50 << 20
+	check := func(dormant, dispatches int, size int64) {
+		t.Helper()
+		resp := eng.Doctor(ctx)
+		want := protocol.DoctorStorageSummary{
+			DormantTasks: dormant, ReclaimableArtifactDispatches: dispatches, ReclaimableArtifactBytes: size,
+		}
+		if resp.DaemonVersion != version.Current() || resp.Storage == nil || *resp.Storage != want {
+			t.Fatalf("doctor version=%q storage=%+v, want %+v", resp.DaemonVersion, resp.Storage, want)
+		}
+		steps := strings.Join(resp.NextSteps, "\n")
+		if strings.Contains(steps, "forkeep close --older-than 24h --readonly-only --dry-run") != (dormant >= 20) ||
+			strings.Contains(steps, "forkeep gc --artifacts --dry-run") != (size >= threshold) {
+			t.Fatalf("unexpected next steps for %+v: %v", want, resp.NextSteps)
+		}
+	}
+	check(0, 0, 0)
+	for i := range 19 {
+		seedDormantTask(t, eng, protocol.Task{ID: fmt.Sprintf("task_%d", i)})
+	}
+	seed := func(id string, age time.Duration) string {
+		dir := filepath.Join(eng.paths.DispatchesDir, id)
+		seedArtifactDispatch(t, eng, id, dir, time.Now().Add(-age).Unix())
+		writeArtifact(t, dir, "raw.stdout.log", "abc")
+		return dir
+	}
+	seed("recent", 23*time.Hour)
+	dir := seed("old", 25*time.Hour)
+	if err := os.Truncate(filepath.Join(dir, "raw.stdout.log"), threshold-1); err != nil {
+		t.Fatal(err)
+	}
+	check(19, 1, threshold-1)
+	if err := os.Truncate(filepath.Join(dir, "raw.stdout.log"), threshold); err != nil {
+		t.Fatal(err)
+	}
+	seedDormantTask(t, eng, protocol.Task{ID: "task_last", Placement: protocol.PlacementNewWorktree, Mode: protocol.ModeEdit})
+	check(20, 1, threshold)
+	_, stop := eng.SubscribeLogs("old")
+	check(20, 0, 0)
+	stop()
+}
+
 func TestWorktreeGCTTL(t *testing.T) {
 	ctx := context.Background()
 	eng, _, _ := setupEngineTest(t)
@@ -1849,6 +1984,20 @@ func setupWorktreeGC(t *testing.T, status protocol.TaskStatus) (*Engine, protoco
 		t.Fatal(err)
 	}
 	return eng, task
+}
+
+func TestWorktreeGCRespectsRecentCurrentTask(t *testing.T) {
+	ctx := context.Background()
+	eng, task := setupWorktreeGC(t, protocol.TaskDormant)
+	req := protocol.GCRequest{DryRun: true, MaxAgeHr: 1}
+	if before, err := eng.GC(ctx, req); err != nil || len(before.Items) != 1 || before.Items[0].Action != "would_remove" {
+		t.Fatalf("initial targets: %+v, %v", before, err)
+	}
+	seedDormantTask(t, eng, protocol.Task{ID: "task_reuse", Placement: protocol.PlacementCurrent,
+		WorktreePath: task.WorktreePath + "/", UpdatedAt: time.Now().Unix()})
+	if after, err := eng.GC(ctx, req); err != nil || len(after.Items) != 0 {
+		t.Fatalf("recently reused worktree selected: %+v, %v", after, err)
+	}
 }
 
 func TestCloseTaskWorktreeBlocked(t *testing.T) {
@@ -2102,7 +2251,7 @@ func TestStopAllActiveContracts(t *testing.T) {
 		seed(t, eng, "live", protocol.Dispatch{ExecStatus: protocol.ExecStopped})
 		// The finished supervisor checks liveness without signaling the group.
 		eng.active["live"].pgid = syscall.Getpgrp()
-		ro, err := store.Open(eng.paths.DBPath + "?_pragma=query_only(ON)&")
+		ro, err := store.OpenReadOnly(eng.paths.DBPath)
 		if err != nil {
 			t.Fatal(err)
 		}
