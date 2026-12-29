@@ -475,16 +475,25 @@ func TestCodexCommandAndParsing(t *testing.T) {
 	for _, tc := range []struct{ line, want string }{
 		{`{"type":"item.started","item":{"type":"command_execution"}}`, ""},
 		{`{"type":"item.completed","item":{"type":"command_execution","command":"pwd"}}`, ""},
-		{`{"type":"item.started","item":{"id":"f","type":"file_change"}}`, ""},
 		{`{"type":"item.completed","item":{"id":"f","type":"file_change","changes":[{"path":"/repo/a.go"},{"path":"/repo/b.go"}]}}`, "file_change: a.go, b.go"},
 		{`{"type":"item.completed","item":{"id":"f3","type":"file_change","changes":[{"path":"/r/1.go"},{"path":"/r/2.go"},{"path":"/r/3.go"},{"path":"/r/4.go"}]}}`, "file_change: 1.go, 2.go, 3.go (+1 more)"},
 	} {
 		evs := d.ParseLine([]byte(tc.line))
 		if tc.want == "" && len(evs) != 0 {
 			t.Errorf("expected no events for %s, got %+v", tc.line, evs)
-		} else if tc.want != "" && (len(evs) != 1 || evs[0].Kind != protocol.EventToolCall || evs[0].ToolPhase != "" || evs[0].Text != tc.want) {
+		} else if tc.want != "" && (len(evs) != 1 || evs[0].Kind != protocol.EventToolCall || evs[0].ToolPhase != protocol.ToolPhaseCompleted || evs[0].Text != tc.want) {
 			t.Errorf("expected %q for %s, got %+v", tc.want, tc.line, evs)
 		}
+	}
+	if evs := d.ParseLine([]byte(`{"type":"item.started","item":{"id":"f","type":"file_change"}}`)); len(evs) != 1 ||
+		evs[0].Kind != protocol.EventToolCall || evs[0].MessageScope != protocol.MessageScopeRoot ||
+		evs[0].ToolPhase != protocol.ToolPhaseStarted || evs[0].ToolID != "" || evs[0].Text != "file_change" || len(evs[0].EditedPaths) != 0 {
+		t.Errorf("unexpected file_change item.started event: %+v", evs)
+	}
+	if evs := d.ParseLine([]byte(`{"type":"item.started","item":{"id":"f","type":"file_change","changes":[{"path":"/repo/a.go"}]}}`)); len(evs) != 1 ||
+		evs[0].Kind != protocol.EventToolCall || evs[0].ToolPhase != protocol.ToolPhaseStarted || evs[0].ToolID != "" ||
+		evs[0].Text != "file_change: a.go" || len(evs[0].EditedPaths) != 0 {
+		t.Errorf("unexpected file_change item.started with paths event: %+v", evs)
 	}
 
 	uEvs := d.ParseLine([]byte(`{"type":"turn.completed","usage":{"input_tokens":1500,"cached_input_tokens":1200,"output_tokens":80,"reasoning_output_tokens":35}}`))
@@ -951,5 +960,178 @@ func TestCursorParseLine(t *testing.T) {
 	if len(got) != 2 || got[0].Kind != protocol.EventSessionBound || got[0].ProviderSessionID != "s1" || got[0].Usage != nil ||
 		got[1].Kind != protocol.EventMessage || got[1].Text != "OK" || !got[1].TurnCompleted || got[1].Usage == nil || *got[1].Usage != want {
 		t.Fatalf("success: %+v", got)
+	}
+}
+
+func TestCodexPhaseAndFileChangePaths(t *testing.T) {
+	d := CodexDriver{}
+	if !ReportsFileChanges(d) || ReportsFileChanges(ClaudeDriver{}) || ReportsFileChanges(AgyDriver{}) || ReportsFileChanges(CursorDriver{}) {
+		t.Fatal("expected only CodexDriver to report structured file changes")
+	}
+
+	for _, tc := range []struct {
+		line  string
+		phase protocol.MessagePhase
+	}{
+		{`{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"checking"}}`, protocol.MessagePhaseCommentary},
+		{`{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"done"}}`, protocol.MessagePhaseFinalAnswer},
+		{`{"type":"item.completed","item":{"type":"agent_message","text":"legacy"}}`, protocol.MessagePhaseUnknown},
+		{`{"type":"item.completed","item":{"type":"agent_message","phase":"other","text":"other"}}`, protocol.MessagePhaseUnknown},
+	} {
+		evs := d.ParseLine([]byte(tc.line))
+		if len(evs) != 1 || evs[0].Kind != protocol.EventMessage || evs[0].MessagePhase != tc.phase || evs[0].MessageScope != protocol.MessageScopeRoot {
+			t.Errorf("%s: got %+v, want phase=%s scope=root", tc.line, evs, tc.phase)
+		}
+	}
+
+	for _, tc := range []struct {
+		name, line, wantText string
+		wantEdited           []string
+		wantFailed           []string
+		wantFailedEmpty      bool
+	}{
+		{
+			name:       "missing_status_legacy",
+			line:       `{"type":"item.completed","item":{"id":"fc1","type":"file_change","changes":[{"path":"/repo/pkg/a.go"},{"path":"cmd/b.go"},{"path":"  "}]}}`,
+			wantText:   "file_change: a.go, b.go",
+			wantEdited: []string{"/repo/pkg/a.go", "cmd/b.go"},
+		},
+		{
+			name:       "completed_status",
+			line:       `{"type":"item.completed","item":{"id":"fc2","type":"file_change","status":"completed","changes":[{"path":"example.txt"}]}}`,
+			wantText:   "file_change: example.txt",
+			wantEdited: []string{"example.txt"},
+		},
+		{
+			name:       "failed_status",
+			line:       `{"type":"item.completed","item":{"id":"fc3","type":"file_change","status":"failed","changes":[{"path":"example.txt"}]}}`,
+			wantText:   "file_change (failed): example.txt",
+			wantFailed: []string{"example.txt"},
+		},
+		{
+			name:       "declined_status",
+			line:       `{"type":"item.completed","item":{"id":"fc4","type":"file_change","status":"declined","changes":[{"path":"example.txt"}]}}`,
+			wantText:   "file_change (declined): example.txt",
+			wantFailed: []string{"example.txt"},
+		},
+		{
+			name:            "failed_empty_changes",
+			line:            `{"type":"item.completed","item":{"id":"fc5","type":"file_change","status":"failed","changes":[]}}`,
+			wantText:        "file_change (failed)",
+			wantFailedEmpty: true,
+		},
+	} {
+		fc := d.ParseLine([]byte(tc.line))
+		if len(fc) != 1 || fc[0].Kind != protocol.EventToolCall || fc[0].ToolPhase != protocol.ToolPhaseCompleted || fc[0].Text != tc.wantText ||
+			!slices.Equal(fc[0].EditedPaths, tc.wantEdited) || !slices.Equal(fc[0].FailedEditedPaths, tc.wantFailed) ||
+			fc[0].FileChangeFailed != tc.wantFailedEmpty {
+			t.Fatalf("%s: unexpected file_change event: %+v", tc.name, fc)
+		}
+	}
+
+	for _, tc := range []struct {
+		line, wantPhase, wantText string
+	}{
+		{`{"type":"item.started","item":{"id":"t1","type":"tool_call","name":"read_file"}}`, protocol.ToolPhaseStarted, "tool_call: read_file"},
+		{`{"type":"item.completed","item":{"id":"t1","type":"tool_call","name":"read_file"}}`, protocol.ToolPhaseCompleted, "tool_call: read_file"},
+		{`{"type":"item.started","item":{"id":"c1","type":"collab_tool_call","tool":"spawn_agent"}}`, protocol.ToolPhaseStarted, "collab_tool_call: spawn_agent"},
+		{`{"type":"item.completed","item":{"id":"c1","type":"collab_tool_call","tool":"spawn_agent"}}`, protocol.ToolPhaseCompleted, "collab_tool_call: spawn_agent"},
+		{`{"type":"item.started","item":{"id":"m1","type":"mcp_tool_call","server":"github","tool":"get_pr"}}`, protocol.ToolPhaseStarted, "mcp: github/get_pr"},
+		{`{"type":"item.completed","item":{"id":"w1","type":"web_search","query":"golang filepath.Rel"}}`, protocol.ToolPhaseCompleted, "web_search: golang filepath.Rel"},
+	} {
+		evs := d.ParseLine([]byte(tc.line))
+		if len(evs) != 1 || evs[0].Kind != protocol.EventToolCall || evs[0].MessageScope != protocol.MessageScopeRoot ||
+			evs[0].ToolPhase != tc.wantPhase || evs[0].ToolID != "" || evs[0].Text != tc.wantText {
+			t.Errorf("%s: got %+v, want phase=%s text=%q tool_id=\"\"", tc.line, evs, tc.wantPhase, tc.wantText)
+		}
+	}
+}
+
+func TestClaudeParentToolUseIDScope(t *testing.T) {
+	d := ClaudeDriver{}
+
+	// Child events with parent_tool_use_id must never bind root session or emit TurnCompleted.
+	childSystem := d.ParseLine([]byte(`{"type":"system","session_id":"child-sess","parent_tool_use_id":"tu_1"}`))
+	if len(childSystem) != 0 {
+		t.Fatalf("child system event must not bind root session: %+v", childSystem)
+	}
+	childAsst := d.ParseLine([]byte(`{"type":"assistant","parent_tool_use_id":"tu_1","message":{"content":[{"type":"text","text":"subagent working"},{"type":"tool_use","name":"Read"}]}}`))
+	if len(childAsst) != 2 || childAsst[0].MessageScope != protocol.MessageScopeChild || childAsst[0].MessagePhase != protocol.MessagePhaseCommentary ||
+		childAsst[1].Kind != protocol.EventToolCall || childAsst[1].MessageScope != protocol.MessageScopeChild {
+		t.Fatalf("unexpected child assistant events: %+v", childAsst)
+	}
+	childRes := d.ParseLine([]byte(`{"type":"result","session_id":"child-sess","parent_tool_use_id":"tu_1","is_error":false,"result":"subagent summary"}`))
+	if len(childRes) != 1 || childRes[0].Kind != protocol.EventMessage || childRes[0].MessageScope != protocol.MessageScopeChild ||
+		childRes[0].MessagePhase != protocol.MessagePhaseCommentary || childRes[0].TurnCompleted || childRes[0].ProviderSessionID != "" {
+		t.Fatalf("child result must not bind session or complete root turn: %+v", childRes)
+	}
+	childErr := d.ParseLine([]byte(`{"type":"result","session_id":"child-sess","parent_tool_use_id":"tu_1","is_error":true,"result":"subagent failed"}`))
+	if len(childErr) != 1 || childErr[0].Kind != protocol.EventError || childErr[0].MessageScope != protocol.MessageScopeChild || childErr[0].TurnCompleted {
+		t.Fatalf("unexpected child error result: %+v", childErr)
+	}
+
+	// Root assistant text alongside tool_use is commentary; text alone is unknown (candidate unless later demoted).
+	rootToolAsst := d.ParseLine([]byte(`{"type":"assistant","message":{"content":[{"type":"text","text":"running tool"},{"type":"tool_use","name":"Bash"}]}}`))
+	if len(rootToolAsst) != 2 || rootToolAsst[0].MessageScope != protocol.MessageScopeRoot || rootToolAsst[0].MessagePhase != protocol.MessagePhaseCommentary {
+		t.Fatalf("expected root text+tool_use marked commentary: %+v", rootToolAsst)
+	}
+	rootTextOnly := d.ParseLine([]byte(`{"type":"assistant","message":{"content":[{"type":"text","text":"hello"}]}}`))
+	if len(rootTextOnly) != 1 || rootTextOnly[0].MessageScope != protocol.MessageScopeRoot || rootTextOnly[0].MessagePhase != protocol.MessagePhaseUnknown {
+		t.Fatalf("expected root text-only marked unknown: %+v", rootTextOnly)
+	}
+
+	// Root result binds session and completes root turn with final_answer phase.
+	rootRes := d.ParseLine([]byte(`{"type":"result","session_id":"root-sess","is_error":false,"result":"Final root answer"}`))
+	if len(rootRes) != 2 || rootRes[0].Kind != protocol.EventSessionBound || rootRes[0].ProviderSessionID != "root-sess" || rootRes[0].MessageScope != protocol.MessageScopeRoot ||
+		rootRes[1].Kind != protocol.EventMessage || rootRes[1].MessageScope != protocol.MessageScopeRoot || rootRes[1].MessagePhase != protocol.MessagePhaseFinalAnswer || !rootRes[1].TurnCompleted {
+		t.Fatalf("unexpected root result: %+v", rootRes)
+	}
+}
+
+func TestModelDiscoveryPaginationAndScannerSafety(t *testing.T) {
+	ctx := context.Background()
+	const codexInit = "read -r init; echo '{\"id\":1,\"result\":{}}'\nread -r ready\n"
+	for _, tc := range []struct {
+		name, script, wantSubstr string
+	}{
+		{
+			name: "repeated_cursor",
+			script: codexInit +
+				"read -r req1; echo '{\"id\":2,\"result\":{\"data\":[{\"id\":\"m1\"}],\"nextCursor\":\"loop\"}}'\n" +
+				"read -r req2; echo '{\"id\":3,\"result\":{\"data\":[{\"id\":\"m2\"}],\"nextCursor\":\"loop\"}}'",
+			wantSubstr: "repeated pagination cursor",
+		},
+		{
+			name: "page_limit",
+			script: codexInit +
+				"i=1; while read -r req; do id=$((i+1)); printf '{\"id\":%d,\"result\":{\"data\":[{\"id\":\"m%d\"}],\"nextCursor\":\"c%d\"}}\\n' \"$id\" \"$i\" \"$i\"; i=$((i+1)); done",
+			wantSubstr: "page limit",
+		},
+		{
+			name: "premature_eof",
+			script: codexInit +
+				"read -r req1; echo '{\"id\":2,\"result\":{\"data\":[{\"id\":\"m1\"}],\"nextCursor\":\"page2\"}}'\nread -r req2",
+			wantSubstr: "before completing",
+		},
+		{
+			name: "scanner_error",
+			script: codexInit +
+				"read -r req1; echo '{\"id\":2,\"result\":{\"data\":[{\"id\":\"m1\"}],\"nextCursor\":\"p2\"}}'\nread -r req2; head -c 4500000 /dev/zero | tr '\\0' 'a'; echo",
+		},
+	} {
+		d := CodexDriver{Binary: fakeBinary(t, tc.script)}
+		if models, err := d.ListModels(ctx); err == nil || len(models) != 0 || (tc.wantSubstr != "" && !strings.Contains(err.Error(), tc.wantSubstr)) {
+			t.Errorf("codex %s: got models=%+v err=%v (want substr %q)", tc.name, models, err, tc.wantSubstr)
+		}
+	}
+
+	for _, tc := range []struct{ name, script string }{
+		{"scanner_error", `printf 'm1\tModel 1\n'; head -c 1200000 /dev/zero | tr '\0' 'a'; echo`},
+		{"empty_exit_0", `exit 0`},
+	} {
+		d := AgyDriver{Binary: fakeBinary(t, tc.script)}
+		if models, err := d.ListModels(ctx); err == nil || len(models) != 0 {
+			t.Errorf("agy %s: expected error, got models=%+v err=%v", tc.name, models, err)
+		}
 	}
 }

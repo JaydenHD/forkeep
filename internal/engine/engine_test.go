@@ -457,8 +457,8 @@ echo '{"type":"msg","text":"late event","ts":120}'`
 				t.Fatalf("%s: missing activity", op)
 			}
 		}
-		if last, _, active := eng.activeSnapshot(d.ID); op != "settle" && (!active || last != 130) {
-			t.Errorf("%s: activity regressed to %d", op, last)
+		if snap, active := eng.activeSnapshot(d.ID); op != "settle" && (!active || snap.lastActivityAt != 130) {
+			t.Errorf("%s: activity regressed to %d", op, snap.lastActivityAt)
 		}
 		var err error
 		switch op {
@@ -1153,8 +1153,12 @@ echo '{"type":"turn.failed","message":"unknown error"}'`)}
 					t.Fatalf("wait %d: %+v, %v", i, w, err)
 				}
 				it := w.Dispatches[0]
-				if it.ExecStatus != want.status || it.Report != nil || it.FailureKind != want.kind || it.Retryable == nil || *it.Retryable != (code == 'I') {
+				if it.ExecStatus != want.status || it.FailureKind != want.kind || it.Retryable == nil || *it.Retryable != (code == 'I') ||
+					(it.Report != nil && (it.Report.Summary != "" || it.Report.Outcome != protocol.OutcomeUnreported)) {
 					t.Fatalf("dispatch %d: want %+v, got %+v", i, want, it)
+				}
+				if (code == 'T' || code == 'W') && (it.Report == nil || it.Report.ExitSignal != "SIGTERM") {
+					t.Fatalf("dispatch %d: expected SIGTERM exit_signal on timed-out report, got %+v", i, it.Report)
 				}
 				steps := strings.Join(w.NextSteps, "\n")
 				if it.FailureKind == protocol.FailureSafetyPolicy && (!strings.Contains(steps, "forkeep logs "+it.DispatchID+" --json") ||
@@ -2411,5 +2415,559 @@ func TestModelsQueryNormalizesCursorAgentAndRequiresExactEffortID(t *testing.T) 
 	resp, err := eng.Models(ctx, protocol.ModelsRequest{Agent: "Cursor", Query: "Claude Opus 5.6", Effort: "medium"})
 	if err != nil || resp.Resolved == nil || resp.Resolved.AgentID != "cursor" || resp.Resolved.ModelID != "claude-opus-5-6-medium" {
 		t.Fatalf("unexpected resolved response: %+v, %v", resp.Resolved, err)
+	}
+}
+
+type codexScriptDriver struct {
+	fakeDriver
+	script string
+}
+
+func (codexScriptDriver) ReportsFileChanges() bool { return true }
+func (d codexScriptDriver) BuildCommand(spec driver.LaunchSpec) (driver.CommandSpec, error) {
+	return driver.CommandSpec{Binary: "sh", Args: []string{"-c", d.script, "worker", spec.WorkDir}, Stdin: spec.Prompt}, nil
+}
+func (codexScriptDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
+	return driver.CodexDriver{}.ParseLine(line)
+}
+
+func TestTurnCompletionPhasesAndLegacyDemotion(t *testing.T) {
+	ctx := context.Background()
+	eng, repo, brief := setupEngineTest(t,
+		codexScriptDriver{
+			fakeDriver: fakeDriver{id: "commentary"},
+			script:     `cat >/dev/null; printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"Still investigating..."}}'`,
+		},
+		codexScriptDriver{
+			fakeDriver: fakeDriver{id: "explicit"},
+			script: `cat >/dev/null
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"First answer\nOUTCOME: blocked"}}'
+printf '%s\n' '{"type":"item.started","item":{"id":"c1","type":"command_execution","command":"true"}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"c1","type":"command_execution","exit_code":0}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Second answer\nOUTCOME: findings_reported"}}'
+printf '%s\n' '{"type":"turn.completed"}'`,
+		},
+		codexScriptDriver{
+			fakeDriver: fakeDriver{id: "inferred"},
+			script: `cat >/dev/null
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"All edits verified."}}'
+printf '%s\n' '{"type":"turn.completed"}'`,
+		},
+		codexScriptDriver{
+			fakeDriver: fakeDriver{id: "legacy"},
+			script: `cat >/dev/null
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Running checks now..."}}'
+printf '%s\n' '{"type":"item.started","item":{"id":"c1","type":"command_execution","command":"true"}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"c1","type":"command_execution","exit_code":0}}'
+printf '%s\n' '{"type":"turn.completed"}'`,
+		},
+		codexScriptDriver{
+			fakeDriver: fakeDriver{id: "collab_early"},
+			script: `cat >/dev/null
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Spawning helper..."}}'
+printf '%s\n' '{"type":"item.started","item":{"id":"ct1","type":"collab_tool_call","tool":"spawn_agent"}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"ct1","type":"collab_tool_call","tool":"spawn_agent"}}'`,
+		},
+		codexScriptDriver{
+			fakeDriver: fakeDriver{id: "mid_final_early"},
+			script: `cat >/dev/null
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Will now run verification"}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"Verifying..."}}'
+printf '%s\n' '{"type":"item.started","item":{"id":"c1","type":"command_execution","command":"true"}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"c1","type":"command_execution","exit_code":0}}'`,
+		},
+		codexScriptDriver{
+			fakeDriver: fakeDriver{id: "file_change_started_early"},
+			script: `cat >/dev/null
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Patching file..."}}'
+printf '%s\n' '{"type":"item.started","item":{"id":"fc1","type":"file_change","status":"in_progress","changes":[{"path":"a.go"}]}}'`,
+		},
+	)
+
+	for _, tc := range []struct {
+		agent        string
+		wantOutcome  protocol.WorkOutcome
+		wantSource   protocol.OutcomeSource
+		wantSummary  string
+		wantArchived string
+	}{
+		{"commentary", protocol.OutcomeUnreported, "", "commentary", "Still investigating..."},
+		{"explicit", protocol.OutcomeFindingsReported, protocol.OutcomeSourceExplicit, "Second answer", ""},
+		{"inferred", protocol.OutcomeDone, protocol.OutcomeSourceInferred, "All edits verified.", ""},
+		{"legacy", protocol.OutcomeUnreported, "", "commentary", "Running checks now..."},
+		{"collab_early", protocol.OutcomeUnreported, "", "commentary", "Spawning helper..."},
+		{"mid_final_early", protocol.OutcomeUnreported, "", "commentary", "Verifying..."},
+		{"file_change_started_early", protocol.OutcomeUnreported, "", "commentary", "Patching file..."},
+	} {
+		sp, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: tc.agent, Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: repo})
+		if err != nil {
+			t.Fatalf("%s spawn: %v", tc.agent, err)
+		}
+		w, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{sp.DispatchID}, BudgetSec: 10})
+		if err != nil || !w.AllSettled || w.Dispatches[0].ExecStatus != protocol.ExecCompleted || w.Dispatches[0].Report == nil {
+			t.Fatalf("%s wait: %+v err=%v", tc.agent, w.Dispatches, err)
+		}
+		r := w.Dispatches[0].Report
+		if w.Dispatches[0].WorkOutcome != tc.wantOutcome || r.OutcomeSource != tc.wantSource || !strings.Contains(r.Summary, tc.wantSummary) {
+			t.Fatalf("%s: outcome=%s source=%s summary=%q", tc.agent, w.Dispatches[0].WorkOutcome, r.OutcomeSource, r.Summary)
+		}
+		if tc.wantArchived != "" {
+			if raw, rerr := os.ReadFile(r.FinalMessagePath); rerr != nil || string(raw) != tc.wantArchived {
+				t.Fatalf("%s final_message.md (%q): %q err=%v", tc.agent, r.FinalMessagePath, raw, rerr)
+			}
+		}
+	}
+}
+
+func TestSharedWorkspaceDiffAttributionAndErrors(t *testing.T) {
+	ctx := context.Background()
+	outsideDir := t.TempDir()
+	var mixedChanges []map[string]string
+	for i := 1; i <= 35; i++ {
+		mixedChanges = append(mixedChanges, map[string]string{"path": fmt.Sprintf("pkg/f_%02d.go", i)})
+	}
+	for i := 1; i <= 10; i++ {
+		mixedChanges = append(mixedChanges,
+			map[string]string{"path": filepath.Join(outsideDir, fmt.Sprintf("ext_%02d.go", i))},
+			map[string]string{"path": fmt.Sprintf("../out_%02d.go", i)},
+		)
+	}
+	mixedEvent, err := json.Marshal(map[string]any{
+		"type": "item.completed",
+		"item": map[string]any{"id": "fc1", "type": "file_change", "changes": mixedChanges},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, repo, brief := setupEngineTest(t,
+		codexScriptDriver{
+			fakeDriver: fakeDriver{id: "codex"},
+			script: fmt.Sprintf(`cat >/dev/null
+mkdir -p "$1/pkg"
+echo "edited" > "$1/pkg/worker.go"
+printf '{"type":"item.completed","item":{"id":"fc1","type":"file_change","changes":[{"path":"%%s/pkg/worker.go"},{"path":"pkg/worker.go"},{"path":%q},{"path":"../escaped.go"}]}}\n' "$1"
+printf '%%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Updated worker.go\nOUTCOME: done"}}'
+printf '%%s\n' '{"type":"turn.completed"}'`, filepath.Join(outsideDir, "temp.go")),
+		},
+		codexScriptDriver{
+			fakeDriver: fakeDriver{id: "outside_only"},
+			script: fmt.Sprintf(`cat >/dev/null
+printf '{"type":"item.completed","item":{"id":"fc1","type":"file_change","changes":[{"path":%q},{"path":"../outside.txt"}]}}\n'
+printf '%%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Verified in temp dir\nOUTCOME: done"}}'
+printf '%%s\n' '{"type":"turn.completed"}'`, filepath.Join(outsideDir, "scratch.go")),
+		},
+		codexScriptDriver{
+			fakeDriver: fakeDriver{id: "capped_mixed"},
+			script: fmt.Sprintf(`cat >/dev/null
+printf '%%s\n' '%s'
+printf '%%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Bulk edited\nOUTCOME: done"}}'
+printf '%%s\n' '{"type":"turn.completed"}'`, string(mixedEvent)),
+		},
+		codexScriptDriver{
+			fakeDriver: fakeDriver{id: "failed_patch"},
+			script: `cat >/dev/null
+printf '%s\n' '{"type":"item.completed","item":{"id":"fc1","type":"file_change","status":"failed","changes":[{"path":"example.txt"}]}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Patch failed\nOUTCOME: blocked"}}'
+printf '%s\n' '{"type":"turn.completed"}'`,
+		},
+		codexScriptDriver{
+			fakeDriver: fakeDriver{id: "failed_partial_write"},
+			script: `cat >/dev/null
+echo "partial" > "$1/partial.txt"
+printf '%s\n' '{"type":"item.completed","item":{"id":"fc1","type":"file_change","status":"failed","changes":[{"path":"partial.txt"}]}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Patch failed mid-write\nOUTCOME: blocked"}}'
+printf '%s\n' '{"type":"turn.completed"}'`,
+		},
+		codexScriptDriver{
+			fakeDriver: fakeDriver{id: "failed_then_succeeded"},
+			script: `cat >/dev/null
+echo "ok" > "$1/retried.txt"
+printf '%s\n' '{"type":"item.completed","item":{"id":"fc1","type":"file_change","status":"failed","changes":[{"path":"retried.txt"}]}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"fc2","type":"file_change","status":"completed","changes":[{"path":"retried.txt"}]}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Retried patch OK\nOUTCOME: done"}}'
+printf '%s\n' '{"type":"turn.completed"}'`,
+		},
+		codexScriptDriver{
+			fakeDriver: fakeDriver{id: "failed_empty_partial"},
+			script: `cat >/dev/null
+echo "partial" > "$1/empty_partial.txt"
+printf '%s\n' '{"type":"item.completed","item":{"id":"fc1","type":"file_change","status":"failed","changes":[]}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Patch failed without paths\nOUTCOME: blocked"}}'
+printf '%s\n' '{"type":"turn.completed"}'`,
+		},
+		startFailDriver{fakeDriver: fakeDriver{id: "startfail"}},
+		codexScriptDriver{
+			fakeDriver: fakeDriver{id: "breakgit"},
+			script: `cat >/dev/null
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Done\nOUTCOME: done"}}'
+printf '%s\n' '{"type":"turn.completed"}'`,
+		},
+	)
+	// Failed file_change with no disk changes must NOT populate tool_edited_files.
+	spFailPatch, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "failed_patch", Mode: protocol.ModeEdit, Worktree: protocol.PlacementCurrent, SpecFile: brief, Cwd: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wFailPatch, _ := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spFailPatch.DispatchID}, BudgetSec: 10})
+	if r := wFailPatch.Dispatches[0].Report; r == nil || len(r.ChangedFiles) != 0 || len(r.ToolEditedFiles) != 0 ||
+		r.DiffState != protocol.DiffStateOK || r.EditEvidence != protocol.EditEvidenceProviderEvents {
+		t.Fatalf("failed patch leaked into tool_edited_files: %+v", r)
+	}
+
+	// Failed file_change followed by successful retry on the same file reports completed attribution cleanly.
+	spRetryPatch, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "failed_then_succeeded", Mode: protocol.ModeEdit, Worktree: protocol.PlacementCurrent, SpecFile: brief, Cwd: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wRetryPatch, _ := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spRetryPatch.DispatchID}, BudgetSec: 10})
+	if r := wRetryPatch.Dispatches[0].Report; r == nil || !slices.Equal(r.ToolEditedFiles, []string{"retried.txt"}) ||
+		!slices.Contains(r.ChangedFiles, "retried.txt") || r.EditEvidence != protocol.EditEvidenceProviderEvents {
+		t.Fatalf("failed-then-succeeded patch attribution: %+v", r)
+	}
+	_ = os.Remove(filepath.Join(repo, "retried.txt"))
+
+	// Failed file_change leaving partial disk write excludes path from tool_edited_files and marks edit_evidence=partial.
+	spPartialPatch, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "failed_partial_write", Mode: protocol.ModeEdit, Worktree: protocol.PlacementCurrent, SpecFile: brief, Cwd: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wPartialPatch, _ := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spPartialPatch.DispatchID}, BudgetSec: 10})
+	if r := wPartialPatch.Dispatches[0].Report; r == nil || len(r.ToolEditedFiles) != 0 ||
+		!slices.Contains(r.ChangedFiles, "partial.txt") || r.EditEvidence != protocol.EditEvidencePartial {
+		t.Fatalf("failed partial write attribution: %+v", r)
+	}
+	_ = os.Remove(filepath.Join(repo, "partial.txt"))
+
+	// Failed file_change with empty changes[] still degrades edit_evidence=partial when disk changes exist.
+	spEmptyPartial, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "failed_empty_partial", Mode: protocol.ModeEdit, Worktree: protocol.PlacementCurrent, SpecFile: brief, Cwd: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wEmptyPartial, _ := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spEmptyPartial.DispatchID}, BudgetSec: 10})
+	if r := wEmptyPartial.Dispatches[0].Report; r == nil || len(r.ToolEditedFiles) != 0 ||
+		!slices.Contains(r.ChangedFiles, "empty_partial.txt") || r.EditEvidence != protocol.EditEvidencePartial {
+		t.Fatalf("failed empty-changes partial write attribution: %+v", r)
+	}
+	_ = os.Remove(filepath.Join(repo, "empty_partial.txt"))
+
+	// Outside-only file_change events must not pollute tool_edited_files on a clean repo.
+	spOut, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "outside_only", Mode: protocol.ModeEdit, Worktree: protocol.PlacementCurrent, SpecFile: brief, Cwd: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wOut, _ := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spOut.DispatchID}, BudgetSec: 10})
+	if r := wOut.Dispatches[0].Report; r == nil || len(r.ChangedFiles) != 0 || len(r.ToolEditedFiles) != 0 ||
+		r.ToolEditedFilesTotal != 0 || r.DiffState != protocol.DiffStateOK || r.EditEvidence != protocol.EditEvidenceProviderEvents {
+		t.Fatalf("outside-only file_change leaked into report: %+v", r)
+	}
+
+	// Mixed 35 in-repo + 10 outside-repo paths: only in-repo paths count toward the 30-item cap and total.
+	spCap, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "capped_mixed", Mode: protocol.ModeEdit, Worktree: protocol.PlacementCurrent, SpecFile: brief, Cwd: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wCap, _ := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spCap.DispatchID}, BudgetSec: 10})
+	if r := wCap.Dispatches[0].Report; r == nil || len(r.ToolEditedFiles) != maxReportChangedFiles || r.ToolEditedFilesTotal != 35 {
+		t.Fatalf("mixed capped tool_edited_files: len=%d total=%d report=%+v", len(r.ToolEditedFiles), r.ToolEditedFilesTotal, r)
+	} else {
+		for _, f := range r.ToolEditedFiles {
+			if strings.HasPrefix(f, "/") || strings.HasPrefix(f, "..") {
+				t.Fatalf("non-repo-relative path leaked into tool_edited_files: %q", f)
+			}
+		}
+	}
+
+	// Pre-existing dirty file in shared checkout.
+	if err := os.WriteFile(filepath.Join(repo, "preexisting.txt"), []byte("dirty\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sp, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "codex", Mode: protocol.ModeEdit, Worktree: protocol.PlacementCurrent, SpecFile: brief, Cwd: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{sp.DispatchID}, BudgetSec: 10})
+	if err != nil || !w.AllSettled || w.Dispatches[0].Report == nil {
+		t.Fatalf("wait shared edit: %+v err=%v", w, err)
+	}
+	rep := w.Dispatches[0].Report
+	if rep.DiffScope != protocol.DiffScopeWorkspaceSinceTaskBase || rep.DiffState != protocol.DiffStateOK ||
+		!slices.Contains(rep.ChangedFiles, "preexisting.txt") || !slices.Contains(rep.ChangedFiles, "pkg/worker.go") ||
+		!slices.Equal(rep.ToolEditedFiles, []string{"pkg/worker.go"}) || rep.EditEvidence != protocol.EditEvidenceProviderEvents {
+		t.Fatalf("unexpected shared workspace diff attribution: %+v", rep)
+	}
+
+	// Readonly task marks diff_state=skipped and leaves diff_scope empty.
+	spRO, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "breakgit", Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wRO, _ := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spRO.DispatchID}, BudgetSec: 10})
+	if r := wRO.Dispatches[0].Report; r == nil || r.DiffState != protocol.DiffStateSkipped || r.DiffScope != "" || r.EditEvidence != "" {
+		t.Fatalf("unexpected readonly diff attribution: %+v", r)
+	}
+
+	// Workspace diff timeout/error sets diff_state=unavailable (not silent empty ok).
+	eng.settleWorkspaceTimeout = time.Nanosecond
+	spErr, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "breakgit", Mode: protocol.ModeEdit, Worktree: protocol.PlacementCurrent, SpecFile: brief, Cwd: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wErr, _ := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spErr.DispatchID}, BudgetSec: 10})
+	if r := wErr.Dispatches[0].Report; r == nil || r.DiffState != protocol.DiffStateUnavailable || r.DiffScope != "" {
+		t.Fatalf("expected diff_state=unavailable on diff timeout, got %+v", r)
+	}
+
+	// ExecStartFailed (process never started) does not attach a spurious WorkerReport or pre-existing dirty files.
+	eng.settleWorkspaceTimeout = 0
+	nonGitDir := t.TempDir()
+	spStartFail, err := eng.Spawn(ctx, protocol.SpawnRequest{
+		Agent: "startfail", Mode: protocol.ModeEdit, Worktree: protocol.PlacementCurrent,
+		AllowInPlaceNoGit: true, SpecFile: brief, Cwd: nonGitDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wStartFail, _ := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spStartFail.DispatchID}, BudgetSec: 10})
+	if d := wStartFail.Dispatches[0]; d.ExecStatus != protocol.ExecStartFailed || d.Report != nil {
+		t.Fatalf("expected start_failed with nil report, got status=%s report=%+v", d.ExecStatus, d.Report)
+	}
+}
+
+func TestRuntimeDiagnosticsLiveAndSettledAndStdinTruncation(t *testing.T) {
+	ctx := context.Background()
+	readyFile := filepath.Join(t.TempDir(), "stderr-emitted")
+	eng, repo, brief := setupEngineTest(t,
+		fakeDriver{
+			id: "live",
+			script: fmt.Sprintf(`cat >/dev/null
+printf 'line1\nline2\n' >&2
+touch %q
+sleep 2
+echo '{"type":"msg","text":"done\nOUTCOME: done"}'`, readyFile),
+		},
+		fakeDriver{
+			id:     "shortstdin",
+			script: `echo '{"type":"msg","text":"partial"}'; exit 0`,
+		},
+	)
+
+	// Verify SQLite user_version remains 1 (no DDL migration).
+	db, err := sql.Open("sqlite", eng.paths.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var uv int
+	if err := db.QueryRow("PRAGMA user_version").Scan(&uv); err != nil || uv != 1 {
+		t.Fatalf("expected SQLite user_version=1, got %d err=%v", uv, err)
+	}
+
+	sp, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "live", Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if _, err := os.Stat(readyFile); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("worker did not emit stderr in time")
+		}
+	}
+	wLive, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{sp.DispatchID}, BudgetSec: 1})
+	if err != nil || len(wLive.Dispatches) != 1 || wLive.Dispatches[0].ExecStatus != protocol.ExecRunning ||
+		wLive.Dispatches[0].StderrLines != 2 || wLive.Dispatches[0].AwakeDurationSec == nil {
+		t.Fatalf("expected live diagnostics while running: %+v err=%v", wLive.Dispatches, err)
+	}
+	wDone, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{sp.DispatchID}, BudgetSec: 10})
+	if err != nil || !wDone.AllSettled || wDone.Dispatches[0].Report == nil ||
+		wDone.Dispatches[0].Report.StderrLines != 2 || wDone.Dispatches[0].Report.AwakeDurationSec == nil ||
+		wDone.Dispatches[0].StderrLines != 2 || wDone.Dispatches[0].AwakeDurationSec == nil {
+		t.Fatalf("expected settled diagnostics persisted in report: %+v err=%v", wDone.Dispatches[0], err)
+	}
+
+	// Stdin short-write on exit-0 without turn.completed must settle as unreported, not done.
+	hugeBrief := filepath.Join(t.TempDir(), "huge.md")
+	if err := os.WriteFile(hugeBrief, []byte(strings.Repeat("x", 768*1024)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	spShort, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "shortstdin", Mode: protocol.ModeReadonly, SpecFile: hugeBrief, Cwd: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wShort, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spShort.DispatchID}, BudgetSec: 10})
+	if err != nil || !wShort.AllSettled || wShort.Dispatches[0].WorkOutcome != protocol.OutcomeUnreported ||
+		wShort.Dispatches[0].Report == nil || !wShort.Dispatches[0].Report.OutputIncomplete {
+		t.Fatalf("expected stdin short-write exit-0 to settle as unreported with output_incomplete: %+v err=%v", wShort.Dispatches[0], err)
+	}
+}
+
+type pausingPrepareDriver struct {
+	fakeDriver
+	mu          sync.Mutex
+	pauseActive bool
+	entered     chan struct{}
+	release     chan struct{}
+}
+
+func (d *pausingPrepareDriver) PrepareLaunch(_ context.Context, spec driver.LaunchSpec) (driver.LaunchSpec, error) {
+	d.mu.Lock()
+	pause := d.pauseActive
+	entered, release := d.entered, d.release
+	d.mu.Unlock()
+	if pause {
+		close(entered)
+		<-release
+	}
+	return spec, nil
+}
+
+func TestSendInterruptIfDispatchGuard(t *testing.T) {
+	ctx := context.Background()
+	sessionBound := filepath.Join(t.TempDir(), "bound")
+	drv := &pausingPrepareDriver{
+		fakeDriver: fakeDriver{
+			id: "slow",
+			script: fmt.Sprintf(`cat >/dev/null
+echo '{"type":"session","id":"sess-1"}'
+touch %q
+sleep 20`, sessionBound),
+		},
+	}
+	eng, repo, brief := setupEngineTest(t, drv)
+	sp1, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "slow", Name: "worker", Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Stop(ctx, protocol.StopRequest{DispatchID: sp1.DispatchID})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if tk, gerr := eng.store.GetTask(ctx, sp1.TaskID); gerr == nil && tk.ProviderSessionID == "sess-1" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("session was not bound in time")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// 1. Mismatched --if-dispatch rejects with active_dispatch_changed without stopping active dispatch.
+	_, err = eng.Send(ctx, protocol.SendRequest{
+		TaskID: sp1.TaskID, BodyFile: brief, Interrupt: true, IfDispatchID: "disp_stale",
+	})
+	var eb *protocol.ErrorBody
+	if !errors.As(err, &eb) || eb.Code != "active_dispatch_changed" ||
+		eb.Data["current_dispatch_id"] != sp1.DispatchID || !strings.Contains(strings.Join(eb.NextSteps, " "), sp1.DispatchID) {
+		t.Fatalf("expected active_dispatch_changed with current dispatch %s, got %v", sp1.DispatchID, err)
+	}
+	if d1, _ := eng.store.GetDispatch(ctx, sp1.DispatchID); d1.ExecStatus != protocol.ExecRunning {
+		t.Fatalf("mismatched --if-dispatch must not stop active dispatch, status=%s", d1.ExecStatus)
+	}
+
+	// 2. Race under lifecycle lock: caller passes matching IfDispatchID=disp1, pauses in PrepareLaunch,
+	// while another Send interrupts disp1 and starts disp2. Caller must reject with active_dispatch_changed
+	// and MUST NOT interrupt disp2.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	drv.mu.Lock()
+	drv.pauseActive = true
+	drv.entered = entered
+	drv.release = release
+	drv.mu.Unlock()
+
+	raceErrCh := make(chan error, 1)
+	go func() {
+		_, rerr := eng.Send(ctx, protocol.SendRequest{
+			TaskID: sp1.TaskID, BodyFile: brief, Interrupt: true, IfDispatchID: sp1.DispatchID,
+		})
+		raceErrCh <- rerr
+	}()
+	<-entered
+	drv.mu.Lock()
+	drv.pauseActive = false
+	drv.mu.Unlock()
+
+	// Matching --if-dispatch succeeds and reports interrupted_dispatch_id=sp1.DispatchID.
+	sp2, err := eng.Send(ctx, protocol.SendRequest{
+		TaskID: sp1.TaskID, BodyFile: brief, Interrupt: true, IfDispatchID: sp1.DispatchID,
+	})
+	if err != nil || sp2.InterruptedDispatchID != sp1.DispatchID || sp2.DispatchID == sp1.DispatchID {
+		t.Fatalf("matching send --interrupt --if-dispatch failed: resp=%+v err=%v", sp2, err)
+	}
+	defer eng.Stop(ctx, protocol.StopRequest{DispatchID: sp2.DispatchID})
+
+	close(release)
+	raceErr := <-raceErrCh
+	var raceBody *protocol.ErrorBody
+	if !errors.As(raceErr, &raceBody) || raceBody.Code != "active_dispatch_changed" ||
+		raceBody.Data["current_dispatch_id"] != sp2.DispatchID {
+		t.Fatalf("expected raced send to fail with active_dispatch_changed(%s), got %v", sp2.DispatchID, raceErr)
+	}
+	if d2, _ := eng.store.GetDispatch(ctx, sp2.DispatchID); d2.ExecStatus != protocol.ExecRunning {
+		t.Fatalf("raced --if-dispatch must not interrupt newer dispatch %s, status=%s", sp2.DispatchID, d2.ExecStatus)
+	}
+
+	// 3. Natural completion race: if the active dispatch settles as ExecCompleted right before
+	// StopDispatch runs, Send must resume without misreporting interrupted_dispatch_id.
+	engDone, repoDone, briefDone := setupEngineTest(t, fakeDriver{
+		id: "fast",
+		script: `cat >/dev/null
+echo '{"type":"session","id":"sess-done"}'
+echo '{"type":"msg","text":"done\nOUTCOME: done"}'`,
+	})
+	spDone, err := engDone.Spawn(ctx, protocol.SpawnRequest{Agent: "fast", Mode: protocol.ModeReadonly, SpecFile: briefDone, Cwd: repoDone})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wDone, _ := engDone.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spDone.DispatchID}, BudgetSec: 10})
+	if !wDone.AllSettled || wDone.Dispatches[0].ExecStatus != protocol.ExecCompleted {
+		t.Fatalf("expected fast dispatch to complete: %+v", wDone)
+	}
+	db, err := sql.Open("sqlite", engDone.paths.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`UPDATE tasks SET status = 'running', active_dispatch_id = ? WHERE id = ?`, spDone.DispatchID, spDone.TaskID); err != nil {
+		t.Fatal(err)
+	}
+	spResume, err := engDone.Send(ctx, protocol.SendRequest{
+		TaskID: spDone.TaskID, BodyFile: briefDone, Interrupt: true, IfDispatchID: spDone.DispatchID,
+	})
+	if err != nil {
+		t.Fatalf("send after natural completion failed: %v", err)
+	}
+	if spResume.InterruptedDispatchID != "" || slices.Contains(spResume.Warnings, "interrupted_previous_dispatch") {
+		t.Fatalf("naturally completed dispatch must not report interrupted_dispatch_id: resp=%+v", spResume)
+	}
+	_, _ = engDone.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spResume.DispatchID}, BudgetSec: 10})
+}
+
+type startFailDriver struct {
+	fakeDriver
+}
+
+func (d startFailDriver) BuildCommand(driver.LaunchSpec) (driver.CommandSpec, error) {
+	return driver.CommandSpec{}, errors.New("simulated start failure")
+}
+
+type failingCatalogDriver struct {
+	fakeDriver
+	listErr error
+}
+
+func (f failingCatalogDriver) ListModels(context.Context) ([]protocol.ModelInfo, error) {
+	return nil, f.listErr
+}
+
+func TestModelsQueryCatalogUnavailable(t *testing.T) {
+	eng, _, _ := setupEngineTest(t, failingCatalogDriver{
+		fakeDriver: fakeDriver{id: "codex"},
+		listErr:    errors.New("incomplete model pagination"),
+	})
+	_, err := eng.Models(context.Background(), protocol.ModelsRequest{Agent: "codex", Query: "gpt-5"})
+	if !isErrorCode(err, "model_catalog_unavailable") {
+		t.Fatalf("expected model_catalog_unavailable, got %v", err)
 	}
 }

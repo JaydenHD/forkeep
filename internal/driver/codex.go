@@ -30,6 +30,7 @@ func (CodexDriver) ID() string                   { return "codex" }
 func (d CodexDriver) BinaryName() string         { return cmp.Or(d.Binary, d.ID()) }
 func (CodexDriver) SupportsWritableDirs() bool   { return true }
 func (CodexDriver) ReportsCumulativeUsage() bool { return true }
+func (CodexDriver) ReportsFileChanges() bool     { return true }
 
 func (d CodexDriver) ProbeHealth(ctx context.Context) protocol.HealthReport {
 	return probeBinaryVersion(ctx, d.ID(), d.BinaryName())
@@ -216,10 +217,12 @@ func (CodexDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 			if evType == "item.completed" {
 				if text, _ := item["text"].(string); strings.TrimSpace(text) != "" {
 					return []protocol.NormalizedEvent{{
-						Timestamp: now,
-						Kind:      protocol.EventMessage,
-						Text:      text,
-						Raw:       append([]byte(nil), line...),
+						Timestamp:    now,
+						Kind:         protocol.EventMessage,
+						MessagePhase: parseCodexMessagePhase(item["phase"]),
+						MessageScope: protocol.MessageScopeRoot,
+						Text:         text,
+						Raw:          append([]byte(nil), line...),
 					}}
 				}
 			}
@@ -255,13 +258,45 @@ func (CodexDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 			}
 			return []protocol.NormalizedEvent{ev}
 		case "file_change":
-			if evType == "item.completed" {
+			paths := extractCodexFileChangePaths(item)
+			if evType == "item.started" {
 				return []protocol.NormalizedEvent{{
-					Timestamp: now,
-					Kind:      protocol.EventToolCall,
-					Text:      formatCodexFileChanges(item),
+					Timestamp:    now,
+					Kind:         protocol.EventToolCall,
+					MessageScope: protocol.MessageScopeRoot,
+					ToolPhase:    protocol.ToolPhaseStarted,
+					Text:         formatCodexFileChanges(paths, ""),
 				}}
 			}
+			rawStatus, _ := item["status"].(string)
+			status := strings.ToLower(strings.TrimSpace(rawStatus))
+			ev := protocol.NormalizedEvent{
+				Timestamp:    now,
+				Kind:         protocol.EventToolCall,
+				MessageScope: protocol.MessageScopeRoot,
+				ToolPhase:    protocol.ToolPhaseCompleted,
+				Text:         formatCodexFileChanges(paths, status),
+			}
+			if status == "" || status == "completed" {
+				ev.EditedPaths = paths
+			} else if len(paths) > 0 {
+				ev.FailedEditedPaths = paths
+			} else {
+				ev.FileChangeFailed = true
+			}
+			return []protocol.NormalizedEvent{ev}
+		case "tool_call", "mcp_tool_call", "collab_tool_call", "web_search":
+			phase := protocol.ToolPhaseStarted
+			if evType == "item.completed" {
+				phase = protocol.ToolPhaseCompleted
+			}
+			return []protocol.NormalizedEvent{{
+				Timestamp:    now,
+				Kind:         protocol.EventToolCall,
+				MessageScope: protocol.MessageScopeRoot,
+				ToolPhase:    phase,
+				Text:         formatCodexToolItem(itemType, item),
+			}}
 		}
 	case "turn.completed":
 		u := parseCodexUsage(raw["usage"])
@@ -272,6 +307,7 @@ func (CodexDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 		return []protocol.NormalizedEvent{{
 			Timestamp:     now,
 			Kind:          kind,
+			MessageScope:  protocol.MessageScopeRoot,
 			Usage:         u,
 			TurnCompleted: true,
 		}}
@@ -298,25 +334,83 @@ func (CodexDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 	return nil
 }
 
-func formatCodexFileChanges(item map[string]any) string {
+func parseCodexMessagePhase(v any) protocol.MessagePhase {
+	s, _ := v.(string)
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "commentary":
+		return protocol.MessagePhaseCommentary
+	case "final_answer":
+		return protocol.MessagePhaseFinalAnswer
+	default:
+		return protocol.MessagePhaseUnknown
+	}
+}
+
+func formatCodexToolItem(itemType string, item map[string]any) string {
+	switch itemType {
+	case "web_search":
+		if q, _ := item["query"].(string); strings.TrimSpace(q) != "" {
+			return "web_search: " + strings.TrimSpace(q)
+		}
+		if action, _ := item["action"].(map[string]any); action != nil {
+			if q, _ := action["query"].(string); strings.TrimSpace(q) != "" {
+				return "web_search: " + strings.TrimSpace(q)
+			}
+		}
+	case "mcp_tool_call":
+		server, _ := item["server"].(string)
+		tool, _ := item["tool"].(string)
+		server, tool = strings.TrimSpace(server), strings.TrimSpace(tool)
+		if server != "" && tool != "" {
+			return "mcp: " + server + "/" + tool
+		}
+		if tool != "" {
+			return "mcp: " + tool
+		}
+	default:
+		name, _ := item["tool"].(string)
+		if strings.TrimSpace(name) == "" {
+			name, _ = item["name"].(string)
+		}
+		if strings.TrimSpace(name) != "" {
+			return itemType + ": " + strings.TrimSpace(name)
+		}
+	}
+	return itemType
+}
+
+func extractCodexFileChangePaths(item map[string]any) []string {
 	changes, _ := item["changes"].([]any)
-	var names []string
+	paths := make([]string, 0, len(changes))
 	for _, entry := range changes {
 		m, _ := entry.(map[string]any)
 		p, _ := m["path"].(string)
+		p = strings.TrimSpace(p)
 		if p == "" {
 			continue
 		}
-		names = append(names, filepath.Base(p))
+		paths = append(paths, p)
 	}
-	if len(names) == 0 {
-		return "file_change"
+	return paths
+}
+
+func formatCodexFileChanges(paths []string, status string) string {
+	prefix := "file_change"
+	if status != "" && status != "completed" {
+		prefix = fmt.Sprintf("file_change (%s)", status)
+	}
+	if len(paths) == 0 {
+		return prefix
+	}
+	names := make([]string, 0, len(paths))
+	for _, p := range paths {
+		names = append(names, filepath.Base(p))
 	}
 	const maxShown = 3
 	if len(names) > maxShown {
-		return fmt.Sprintf("file_change: %s (+%d more)", strings.Join(names[:maxShown], ", "), len(names)-maxShown)
+		return fmt.Sprintf("%s: %s (+%d more)", prefix, strings.Join(names[:maxShown], ", "), len(names)-maxShown)
 	}
-	return "file_change: " + strings.Join(names, ", ")
+	return prefix + ": " + strings.Join(names, ", ")
 }
 
 func parseCodexUsage(v any) *protocol.TokenUsage {
@@ -401,9 +495,11 @@ func (d CodexDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, erro
 	sc := bufio.NewScanner(stdout)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 
+	const maxModelListPages = 10
 	var models []protocol.ModelInfo
 	nextReqID := 2
-	var pendingCursor string
+	pages := 0
+	seenCursors := map[string]struct{}{"": {}}
 
 	sendModelList := func(cursor string) error {
 		params := map[string]any{"limit": 100, "includeHidden": false}
@@ -509,12 +605,22 @@ func (d CodexDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, erro
 					IsDefault:             row.IsDefault,
 				})
 			}
-			pendingCursor = page.NextCursor
-			if pendingCursor == "" || nextReqID >= 10 {
+			pages++
+			if page.NextCursor == "" {
+				if len(models) == 0 {
+					return nil, errors.New("codex model/list returned no models")
+				}
 				return models, nil
 			}
+			if _, dup := seenCursors[page.NextCursor]; dup {
+				return nil, fmt.Errorf("codex model/list repeated pagination cursor %q", page.NextCursor)
+			}
+			if pages >= maxModelListPages {
+				return nil, fmt.Errorf("codex model/list exceeded %d-page limit with remaining cursor", maxModelListPages)
+			}
+			seenCursors[page.NextCursor] = struct{}{}
 			nextReqID++
-			if err := sendModelList(pendingCursor); err != nil {
+			if err := sendModelList(page.NextCursor); err != nil {
 				return nil, err
 			}
 		}
@@ -522,8 +628,11 @@ func (d CodexDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, erro
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if len(models) > 0 {
-		return models, nil
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("read codex model/list stream: %w", err)
+	}
+	if pages > 0 {
+		return nil, errors.New("codex app-server exited before completing model/list pagination")
 	}
 	return nil, errors.New("codex app-server exited before returning model/list")
 }

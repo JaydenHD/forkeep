@@ -21,8 +21,11 @@ import (
 )
 
 const (
-	maxHashFileBytes = 1 << 20 // 1 MiB cap per dirty file when computing delta digest
-	maxDiffBytes     = 64 << 10
+	maxHashFileBytes          = 1 << 20  // 1 MiB cap per dirty file when computing delta digest
+	maxHashTotalBytes         = 16 << 20 // 16 MiB total dirty-file read budget per snapshot
+	maxHashFiles              = 200      // Maximum dirty files to content-hash per snapshot
+	maxDiffBytes              = 64 << 10
+	incompleteDirtyHashPrefix = "incomplete:"
 )
 
 var (
@@ -204,6 +207,7 @@ func (w WorktreeResult) Rollback(ctx context.Context) error {
 type SnapshotInfo struct {
 	HeadSHA        string
 	DirtyHash      string
+	Incomplete     bool
 	ChangedFiles   []string
 	UntrackedFiles []string
 }
@@ -213,6 +217,14 @@ type DiffResult struct {
 	DiffStat     string
 	Patch        string
 	Truncated    bool
+}
+
+type SettleResult struct {
+	Snapshot    SnapshotInfo
+	Diff        DiffResult
+	IsGit       bool
+	DiffErr     error
+	DiffPartial bool
 }
 
 // ResolveRepoRoot looks up a repository without refreshing its index or scanning files.
@@ -371,17 +383,12 @@ func CreateWorktree(
 	return wt, nil
 }
 
-func Snapshot(ctx context.Context, dir string) SnapshotInfo {
-	head, _ := resolveCommit(ctx, dir, "HEAD")
-	status, err := runGitReadOnly(ctx, dir, "status", "--porcelain", "-z", "-uall", "--ignore-submodules=none")
-	if err != nil {
-		return SnapshotInfo{HeadSHA: head}
-	}
+type statusEntry struct {
+	code string
+	path string
+}
 
-	type statusEntry struct {
-		code string
-		path string
-	}
+func parsePorcelainStatus(status string) []statusEntry {
 	var entries []statusEntry
 	records := strings.Split(status, "\x00")
 	for i := 0; i < len(records); i++ {
@@ -403,10 +410,16 @@ func Snapshot(ctx context.Context, dir string) SnapshotInfo {
 		}
 		return entries[i].code < entries[j].code
 	})
+	return entries
+}
 
+func buildSnapshotFromEntries(ctx context.Context, dir, head string, entries []statusEntry, maxFiles int, maxTotalBytes int64) SnapshotInfo {
 	h := sha256.New()
 	changed := make([]string, 0, len(entries))
 	var untracked []string
+	hashedFiles := 0
+	var hashedBytes int64
+	budgetCapped := false
 	for _, entry := range entries {
 		changed = append(changed, entry.path)
 		if entry.code == "??" {
@@ -417,28 +430,66 @@ func Snapshot(ctx context.Context, dir string) SnapshotInfo {
 		h.Write([]byte(entry.path))
 		h.Write([]byte{0})
 
+		if ctx.Err() != nil || hashedFiles >= maxFiles || hashedBytes >= maxTotalBytes {
+			budgetCapped = true
+			h.Write([]byte{'\n'})
+			continue
+		}
 		full := filepath.Join(dir, entry.path)
 		if st, err := os.Lstat(full); err == nil {
 			if st.Mode().IsRegular() {
 				h.Write([]byte(strconv.FormatInt(st.Size(), 10)))
+				rem := min(int64(maxHashFileBytes), maxTotalBytes-hashedBytes)
+				if rem < int64(maxHashFileBytes) && st.Size() > rem {
+					budgetCapped = true
+				}
 				if f, err := os.Open(full); err == nil {
-					_, _ = io.CopyN(h, f, maxHashFileBytes)
+					n, _ := io.CopyN(h, f, rem)
 					_ = f.Close()
+					hashedBytes += n
+					hashedFiles++
 				}
 			} else if st.Mode()&os.ModeSymlink != 0 {
 				if tgt, lerr := os.Readlink(full); lerr == nil {
 					h.Write([]byte(tgt))
 				}
+				hashedFiles++
 			}
 		}
 		h.Write([]byte{'\n'})
 	}
+	dirtyHash := hex.EncodeToString(h.Sum(nil))[:16]
+	if budgetCapped {
+		dirtyHash = incompleteDirtyHashPrefix + dirtyHash
+	}
 	return SnapshotInfo{
 		HeadSHA:        head,
-		DirtyHash:      hex.EncodeToString(h.Sum(nil))[:16],
+		DirtyHash:      dirtyHash,
+		Incomplete:     budgetCapped,
 		ChangedFiles:   changed,
 		UntrackedFiles: untracked,
 	}
+}
+
+func isIncompleteDirtyHash(hash string) bool {
+	return strings.HasPrefix(hash, incompleteDirtyHashPrefix)
+}
+
+func gitStatusEntries(ctx context.Context, dir string) ([]statusEntry, error) {
+	status, err := runGitReadOnly(ctx, dir, "status", "--porcelain", "-z", "-uall", "--ignore-submodules=none")
+	if err != nil {
+		return nil, err
+	}
+	return parsePorcelainStatus(status), nil
+}
+
+func Snapshot(ctx context.Context, dir string) SnapshotInfo {
+	head, _ := resolveCommit(ctx, dir, "HEAD")
+	entries, err := gitStatusEntries(ctx, dir)
+	if err != nil {
+		return SnapshotInfo{HeadSHA: head}
+	}
+	return buildSnapshotFromEntries(ctx, dir, head, entries, maxHashFiles, maxHashTotalBytes)
 }
 
 // ComputeDelta checks if external edits occurred since prevHead/prevDirty and builds a compact invalidation notice.
@@ -450,12 +501,18 @@ func ComputeDelta(ctx context.Context, dir, prevHead, prevDirty string) (bool, s
 	if curr.HeadSHA == "" && curr.DirtyHash == "" {
 		return false, ""
 	}
-	if curr.HeadSHA == prevHead && curr.DirtyHash == prevDirty {
+	incomplete := isIncompleteDirtyHash(prevDirty) || curr.Incomplete || isIncompleteDirtyHash(curr.DirtyHash)
+	hashesMatch := curr.HeadSHA == prevHead && curr.DirtyHash == prevDirty
+	if !incomplete && hashesMatch {
 		return false, ""
 	}
 	var b strings.Builder
 	b.WriteString("[Forkeep Workspace Notice]\n")
-	b.WriteString("Files in this workspace changed externally since your previous turn:\n")
+	if incomplete && hashesMatch {
+		b.WriteString("Workspace snapshot exceeded the dirty-file hash budget, so external edits could not be ruled out since your previous turn:\n")
+	} else {
+		b.WriteString("Files in this workspace changed externally since your previous turn:\n")
+	}
 	if prevHead != "" && curr.HeadSHA != prevHead {
 		fmt.Fprintf(&b, "- HEAD moved: %s -> %s\n", shortSHA(prevHead), shortSHA(curr.HeadSHA))
 	}
@@ -474,34 +531,52 @@ func ComputeDelta(ctx context.Context, dir, prevHead, prevDirty string) (bool, s
 	return true, b.String()
 }
 
-func Diff(ctx context.Context, dir, baseCommit string, statOnly bool) (DiffResult, error) {
-	info, err := InspectRepo(ctx, dir)
+func resolveGitRoot(ctx context.Context, dir string) (string, bool, error) {
+	abs, err := CanonicalPath(dir)
 	if err != nil {
-		return DiffResult{}, err
+		return "", false, err
 	}
-	if !info.IsGit {
-		return DiffResult{}, ErrNotGitRepo
+	out, err := runGitReadOnly(ctx, abs, "rev-parse", "--show-toplevel")
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", false, ctx.Err()
+		}
+		return abs, false, nil
 	}
+	root := cleanGitTopLevel(out, "")
+	if root == "" {
+		return abs, false, nil
+	}
+	return root, true, nil
+}
+
+func resolveDiffRef(ctx context.Context, repoRoot, headSHA, baseCommit string) (string, error) {
 	ref := baseCommit
 	if ref == "" {
-		ref = info.HeadSHA
+		ref = headSHA
 		if ref == "" {
-			ref = EmptyTreeSHA(ctx, info.RepoRoot)
+			ref = EmptyTreeSHA(ctx, repoRoot)
 		}
-	} else if !IsEmptyTreeSHA(ref) {
-		ref, err = resolveCommit(ctx, info.RepoRoot, ref)
-		if err != nil {
-			return DiffResult{}, fmt.Errorf("resolve base ref %q: %w", baseCommit, err)
-		}
+		return ref, nil
 	}
-	snap := Snapshot(ctx, info.RepoRoot)
+	if IsEmptyTreeSHA(ref) {
+		return ref, nil
+	}
+	resolved, err := resolveCommit(ctx, repoRoot, ref)
+	if err != nil {
+		return "", fmt.Errorf("resolve base ref %q: %w", baseCommit, err)
+	}
+	return resolved, nil
+}
+
+func diffFromUntracked(ctx context.Context, repoRoot, ref string, untracked []string, statOnly bool) (DiffResult, bool, error) {
 	// Combine tracked diff against baseCommit (or empty tree on unborn HEAD) with any untracked files.
 	diffArgs := func(extra ...string) []string {
 		return append(append([]string{"-c", "core.quotePath=false", "diff", "--ignore-submodules=none"}, extra...), ref, "--")
 	}
-	nameOut, err := runGitReadOnly(ctx, info.RepoRoot, diffArgs("--name-only", "-z")...)
+	nameOut, err := runGitReadOnly(ctx, repoRoot, diffArgs("--name-only", "-z")...)
 	if err != nil {
-		return DiffResult{}, err
+		return DiffResult{}, false, err
 	}
 	fileSet := make(map[string]struct{})
 	for _, f := range strings.Split(nameOut, "\x00") {
@@ -509,10 +584,8 @@ func Diff(ctx context.Context, dir, baseCommit string, statOnly bool) (DiffResul
 			fileSet[f] = struct{}{}
 		}
 	}
-	var untracked []string
-	for _, f := range snap.UntrackedFiles {
+	for _, f := range untracked {
 		fileSet[f] = struct{}{}
-		untracked = append(untracked, f)
 	}
 	files := make([]string, 0, len(fileSet))
 	for f := range fileSet {
@@ -520,9 +593,9 @@ func Diff(ctx context.Context, dir, baseCommit string, statOnly bool) (DiffResul
 	}
 	sort.Strings(files)
 
-	statOut, err := runGitReadOnly(ctx, info.RepoRoot, diffArgs("--stat")...)
+	statOut, err := runGitReadOnly(ctx, repoRoot, diffArgs("--stat")...)
 	if err != nil {
-		return DiffResult{}, err
+		return DiffResult{ChangedFiles: files}, true, err
 	}
 	diffStat := strings.TrimSpace(statOut)
 	if len(untracked) > 0 {
@@ -541,14 +614,77 @@ func Diff(ctx context.Context, dir, baseCommit string, statOnly bool) (DiffResul
 		DiffStat:     diffStat,
 	}
 	if statOnly {
-		return res, nil
+		return res, false, nil
 	}
-	patchOut, err := readGitPatch(ctx, info.RepoRoot, false, diffArgs()...)
+	patchOut, err := readGitPatch(ctx, repoRoot, false, diffArgs()...)
+	if err != nil {
+		return res, true, err
+	}
+	res.Patch, res.Truncated = buildFullPatch(ctx, repoRoot, patchOut, untracked)
+	return res, false, nil
+}
+
+// SettleWorkspace collects the post-turn snapshot and (for edit tasks) a stat-only diff
+// using a single `git status` scan.
+func SettleWorkspace(ctx context.Context, dir, baseCommit string, includeDiff bool) SettleResult {
+	root, isGit, err := resolveGitRoot(ctx, dir)
+	if err != nil {
+		return SettleResult{DiffErr: err}
+	}
+	if !isGit {
+		if includeDiff {
+			return SettleResult{IsGit: false, DiffErr: ErrNotGitRepo}
+		}
+		return SettleResult{IsGit: false}
+	}
+	head, _ := resolveCommit(ctx, root, "HEAD")
+	entries, statusErr := gitStatusEntries(ctx, root)
+	if statusErr != nil {
+		res := SettleResult{Snapshot: SnapshotInfo{HeadSHA: head}, IsGit: true}
+		if includeDiff {
+			res.DiffErr = statusErr
+		}
+		return res
+	}
+	snap := buildSnapshotFromEntries(ctx, root, head, entries, maxHashFiles, maxHashTotalBytes)
+	res := SettleResult{Snapshot: snap, IsGit: true}
+	if !includeDiff {
+		return res
+	}
+	ref, err := resolveDiffRef(ctx, root, head, baseCommit)
+	if err != nil {
+		res.DiffErr = err
+		return res
+	}
+	res.Diff, res.DiffPartial, res.DiffErr = diffFromUntracked(ctx, root, ref, snap.UntrackedFiles, true)
+	return res
+}
+
+func Diff(ctx context.Context, dir, baseCommit string, statOnly bool) (DiffResult, error) {
+	root, isGit, err := resolveGitRoot(ctx, dir)
 	if err != nil {
 		return DiffResult{}, err
 	}
-	res.Patch, res.Truncated = buildFullPatch(ctx, info.RepoRoot, patchOut, untracked)
-	return res, nil
+	if !isGit {
+		return DiffResult{}, ErrNotGitRepo
+	}
+	head, _ := resolveCommit(ctx, root, "HEAD")
+	ref, err := resolveDiffRef(ctx, root, head, baseCommit)
+	if err != nil {
+		return DiffResult{}, err
+	}
+	entries, err := gitStatusEntries(ctx, root)
+	if err != nil {
+		return DiffResult{}, err
+	}
+	var untracked []string
+	for _, entry := range entries {
+		if entry.code == "??" {
+			untracked = append(untracked, entry.path)
+		}
+	}
+	res, _, err := diffFromUntracked(ctx, root, ref, untracked, statOnly)
+	return res, err
 }
 
 const maxUntrackedPatchFileBytes = 2 * 1024 * 1024

@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"regexp"
@@ -74,6 +75,9 @@ func (r *Resolver) ListModels(ctx context.Context, agentID string, refresh bool)
 			continue
 		}
 		models, err := d.ListModels(ctx)
+		if err == nil && len(models) == 0 {
+			err = errors.New("returned no models")
+		}
 		if err != nil {
 			if len(cached.models) > 0 {
 				all = append(all, cached.models...)
@@ -83,14 +87,33 @@ func (r *Resolver) ListModels(ctx context.Context, agentID string, refresh bool)
 			}
 			continue
 		}
-		if len(models) > 0 {
-			r.mu.Lock()
-			r.cache[d.ID()] = cachedCatalog{models: models, fetchedAt: time.Now()}
-			r.mu.Unlock()
-			all = append(all, models...)
-		}
+		r.mu.Lock()
+		r.cache[d.ID()] = cachedCatalog{models: models, fetchedAt: time.Now()}
+		r.mu.Unlock()
+		all = append(all, models...)
 	}
 	return all, warnings, nil
+}
+
+func ResolveDiscovered(models []protocol.ModelInfo, warnings []string, agentID, rawModel, rawEffort string) (protocol.ResolvedModelInfo, error) {
+	agentID = normalizeAgentID(agentID)
+	if len(models) == 0 && len(warnings) > 0 && agentID != "claude" && agentID != "cursor" {
+		detail := strings.Join(warnings, "; ")
+		return protocol.ResolvedModelInfo{}, &protocol.ErrorBody{
+			Code:    "model_catalog_unavailable",
+			Message: fmt.Sprintf("Model catalog for %s is unavailable (%s); cannot validate model %q.", agentID, detail, rawModel),
+			Data: map[string]any{
+				"agent":    agentID,
+				"query":    rawModel,
+				"warnings": warnings,
+			},
+			NextSteps: []string{
+				fmt.Sprintf("Run `forkeep models --agent %s --refresh --json` or `forkeep doctor --json` to diagnose model discovery.", agentID),
+				"Omit --model to use the provider default once the agent CLI is healthy.",
+			},
+		}
+	}
+	return ResolveModels(models, agentID, rawModel, rawEffort)
 }
 
 func (r *Resolver) Resolve(ctx context.Context, agentID, rawModel, rawEffort string, refresh bool) (protocol.ResolvedModelInfo, error) {
@@ -98,11 +121,11 @@ func (r *Resolver) Resolve(ctx context.Context, agentID, rawModel, rawEffort str
 	if strings.TrimSpace(rawModel) == "" {
 		return validateEffort(agentID, protocol.ModelInfo{}, normalizeEffort(rawEffort))
 	}
-	models, _, err := r.ListModels(ctx, agentID, refresh)
+	models, warnings, err := r.ListModels(ctx, agentID, refresh)
 	if err != nil {
 		return protocol.ResolvedModelInfo{}, err
 	}
-	return ResolveModels(models, agentID, rawModel, rawEffort)
+	return ResolveDiscovered(models, warnings, agentID, rawModel, rawEffort)
 }
 
 // Cursor advertises composite model IDs, but accepts explicit overrides on unlisted base IDs.

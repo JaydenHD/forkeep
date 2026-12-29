@@ -59,22 +59,36 @@ func (ClaudeDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 		return nil
 	}
 	now := time.Now().Unix()
+	parentToolUseID, _ := raw["parent_tool_use_id"].(string)
+	isChild := strings.TrimSpace(parentToolUseID) != ""
+	scope := protocol.MessageScopeRoot
+	if isChild {
+		scope = protocol.MessageScopeChild
+	}
+
 	var events []protocol.NormalizedEvent
-	if sid, _ := raw["session_id"].(string); sid != "" {
-		evType, _ := raw["type"].(string)
-		if evType == "system" || evType == "result" {
+	evType, _ := raw["type"].(string)
+	if !isChild {
+		if sid, _ := raw["session_id"].(string); sid != "" && (evType == "system" || evType == "result") {
 			events = append(events, protocol.NormalizedEvent{
 				Timestamp:         now,
 				Kind:              protocol.EventSessionBound,
+				MessageScope:      protocol.MessageScopeRoot,
 				ProviderSessionID: sid,
 			})
 		}
 	}
-	evType, _ := raw["type"].(string)
 	switch evType {
 	case "assistant":
 		msg, _ := raw["message"].(map[string]any)
 		content, _ := msg["content"].([]any)
+		hasToolUse := false
+		for _, item := range content {
+			if blk, _ := item.(map[string]any); blk != nil && blk["type"] == "tool_use" {
+				hasToolUse = true
+				break
+			}
+		}
 		for _, item := range content {
 			blk, _ := item.(map[string]any)
 			if blk == nil {
@@ -84,17 +98,24 @@ func (ClaudeDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 			case "tool_use":
 				if name, _ := blk["name"].(string); name != "" {
 					events = append(events, protocol.NormalizedEvent{
-						Timestamp: now,
-						Kind:      protocol.EventToolCall,
-						Text:      name,
+						Timestamp:    now,
+						Kind:         protocol.EventToolCall,
+						MessageScope: scope,
+						Text:         name,
 					})
 				}
 			case "text":
 				if txt, _ := blk["text"].(string); strings.TrimSpace(txt) != "" {
+					phase := protocol.MessagePhaseUnknown
+					if isChild || hasToolUse {
+						phase = protocol.MessagePhaseCommentary
+					}
 					events = append(events, protocol.NormalizedEvent{
-						Timestamp: now,
-						Kind:      protocol.EventMessage,
-						Text:      txt,
+						Timestamp:    now,
+						Kind:         protocol.EventMessage,
+						MessagePhase: phase,
+						MessageScope: scope,
+						Text:         txt,
 					})
 				}
 			}
@@ -102,25 +123,35 @@ func (ClaudeDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 	case "result":
 		isErr, _ := raw["is_error"].(bool)
 		resText, _ := raw["result"].(string)
-		if isErr {
+		switch {
+		case isErr:
 			events = append(events, protocol.NormalizedEvent{
-				Timestamp: now,
-				Kind:      protocol.EventError,
-				Text:      resText,
-				Raw:       append([]byte(nil), line...),
+				Timestamp:    now,
+				Kind:         protocol.EventError,
+				MessageScope: scope,
+				Text:         resText,
+				Raw:          append([]byte(nil), line...),
 			})
-		} else if strings.TrimSpace(resText) != "" {
-			events = append(events, protocol.NormalizedEvent{
+		case strings.TrimSpace(resText) != "":
+			ev := protocol.NormalizedEvent{
 				Timestamp:     now,
 				Kind:          protocol.EventMessage,
+				MessagePhase:  protocol.MessagePhaseFinalAnswer,
+				MessageScope:  scope,
 				Text:          resText,
-				TurnCompleted: true,
-				Raw:           append([]byte(nil), line...),
-			})
-		} else {
+				TurnCompleted: !isChild,
+			}
+			if isChild {
+				ev.MessagePhase = protocol.MessagePhaseCommentary
+			} else {
+				ev.Raw = append([]byte(nil), line...)
+			}
+			events = append(events, ev)
+		case !isChild:
 			events = append(events, protocol.NormalizedEvent{
 				Timestamp:     now,
 				Kind:          protocol.EventTurnCompleted,
+				MessageScope:  protocol.MessageScopeRoot,
 				TurnCompleted: true,
 			})
 		}

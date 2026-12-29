@@ -5,12 +5,14 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -957,5 +959,367 @@ printf '%s\n' '{"event":"result","result":{"status":"CANCELLED"}}'`,
 	})
 	if resD.ExecStatus != protocol.ExecCrashed || resD.ErrorMessage != "flush failed" {
 		t.Fatalf("expected error after message to settle as crashed, got %+v", resD)
+	}
+}
+
+type stubClaudeDriver struct {
+	stubTurnDriver
+}
+
+func (stubClaudeDriver) ID() string { return "claude" }
+func (stubClaudeDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
+	return driver.ClaudeDriver{}.ParseLine(line)
+}
+
+func TestParseWorkerFooterWithSource(t *testing.T) {
+	out, src, q, sum := ParseWorkerFooterWithSource("Implemented fix.\nOUTCOME: done")
+	if out != protocol.OutcomeDone || src != protocol.OutcomeSourceExplicit || q != "" || sum != "Implemented fix." {
+		t.Fatalf("explicit footer: out=%s src=%s q=%q sum=%q", out, src, q, sum)
+	}
+	out2, src2, q2, sum2 := ParseWorkerFooterWithSource("Implemented fix without footer.")
+	if out2 != protocol.OutcomeDone || src2 != protocol.OutcomeSourceInferred || q2 != "" || sum2 != "Implemented fix without footer." {
+		t.Fatalf("inferred footer: out=%s src=%s q=%q sum=%q", out2, src2, q2, sum2)
+	}
+}
+
+func TestRunMessagePhasesFinalSelectionAndLegacyDemotion(t *testing.T) {
+	for _, tc := range []struct {
+		name, script, wantLast, wantPartial, wantArchive string
+	}{
+		{
+			name:        "commentary_only_exit0",
+			script:      `printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"Checking repo..."}}'`,
+			wantPartial: "Checking repo...",
+			wantArchive: "Checking repo...",
+		},
+		{
+			name: "multiple_final_answer_last_wins",
+			script: `printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Draft answer"}}'
+printf '%s\n' '{"type":"item.started","item":{"id":"c1","type":"command_execution","command":"go test"}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"c1","type":"command_execution","exit_code":0}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Final verified answer\nOUTCOME: done"}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"Trailing commentary"}}'
+printf '%s\n' '{"type":"turn.completed"}'`,
+			wantLast:    "Final verified answer\nOUTCOME: done",
+			wantArchive: "Final verified answer\nOUTCOME: done",
+		},
+		{
+			name: "legacy_pre_tool_demoted",
+			script: `printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Let me inspect files first."}}'
+printf '%s\n' '{"type":"item.started","item":{"id":"c1","type":"command_execution","command":"ls"}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"c1","type":"command_execution","exit_code":0}}'
+printf '%s\n' '{"type":"turn.completed"}'`,
+			wantPartial: "Let me inspect files first.",
+			wantArchive: "Let me inspect files first.",
+		},
+		{
+			name: "legacy_collab_tool_call_early_exit",
+			script: `printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Delegating check..."}}'
+printf '%s\n' '{"type":"item.started","item":{"id":"ct1","type":"collab_tool_call","tool":"spawn_agent"}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"ct1","type":"collab_tool_call","tool":"spawn_agent"}}'`,
+			wantPartial: "Delegating check...",
+			wantArchive: "Delegating check...",
+		},
+		{
+			name: "legacy_tool_call_and_web_search_early_exit",
+			script: `printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Searching docs..."}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"ws1","type":"web_search","query":"forkeep"}}'`,
+			wantPartial: "Searching docs...",
+			wantArchive: "Searching docs...",
+		},
+		{
+			name: "mid_turn_final_answer_followed_by_tool_early_exit",
+			script: `printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Continuing verification now..."}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"Running tests..."}}'
+printf '%s\n' '{"type":"item.started","item":{"id":"c1","type":"command_execution","command":"go test"}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"c1","type":"command_execution","exit_code":0}}'`,
+			wantPartial: "Running tests...",
+			wantArchive: "Running tests...",
+		},
+		{
+			name: "untagged_followed_by_file_change_started_early_exit",
+			script: `printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Applying patch now..."}}'
+printf '%s\n' '{"type":"item.started","item":{"id":"fc1","type":"file_change","status":"in_progress","changes":[{"path":"a.go"}]}}'`,
+			wantPartial: "Applying patch now...",
+			wantArchive: "Applying patch now...",
+		},
+		{
+			name: "final_answer_followed_by_file_change_started_early_exit",
+			script: `printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Updating file now..."}}'
+printf '%s\n' '{"type":"item.started","item":{"id":"fc1","type":"file_change","status":"in_progress","changes":[{"path":"a.go"}]}}'`,
+			wantPartial: "Updating file now...",
+			wantArchive: "Updating file now...",
+		},
+		{
+			name: "untagged_followed_by_failed_file_change_early_exit",
+			script: `printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Editing example.txt..."}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"fc1","type":"file_change","status":"failed","changes":[{"path":"example.txt"}]}}'`,
+			wantPartial: "Editing example.txt...",
+			wantArchive: "Editing example.txt...",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			art := t.TempDir()
+			res := Run(context.Background(), RunParams{
+				ArtifactDir: art, WorkDir: t.TempDir(), WallTimeout: 5 * time.Second,
+				Driver: usageDriver{stubTurnDriver: stubTurnDriver{script: tc.script}},
+			})
+			if res.ExecStatus != protocol.ExecCompleted || res.LastMessage != tc.wantLast || res.PartialMessage != tc.wantPartial {
+				t.Fatalf("unexpected result: %+v", res)
+			}
+			if raw, err := os.ReadFile(filepath.Join(art, "final_message.md")); err != nil || string(raw) != tc.wantArchive {
+				t.Fatalf("final_message.md: %q err=%v, want %q", raw, err, tc.wantArchive)
+			}
+		})
+	}
+}
+
+func TestRunClaudeChildResultDoesNotCompleteRootTurn(t *testing.T) {
+	var boundSession string
+	res := Run(context.Background(), RunParams{
+		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(),
+		WallTimeout: 5 * time.Second, IdleTimeout: 5 * time.Second,
+		TeardownGrace: 100 * time.Millisecond,
+		OnSessionBound: func(sid string) {
+			boundSession = sid
+		},
+		Driver: stubClaudeDriver{stubTurnDriver: stubTurnDriver{
+			script: `printf '%s\n' '{"type":"system","session_id":"sess-root"}'
+printf '%s\n' '{"type":"result","session_id":"sess-child","parent_tool_use_id":"tu_1","is_error":false,"result":"subagent done"}'
+printf '%s\n' '{"type":"result","session_id":"sess-child","parent_tool_use_id":"tu_2","is_error":true,"result":"subagent failed"}'
+sleep 0.3
+printf '%s\n' '{"type":"result","session_id":"sess-root","is_error":false,"result":"Root answer.\nOUTCOME: done"}'`,
+		}},
+	})
+	if res.ExecStatus != protocol.ExecCompleted || res.ErrorMessage != "" || boundSession != "sess-root" ||
+		res.LastMessage != "Root answer.\nOUTCOME: done" || !res.TurnCompleted {
+		t.Fatalf("child result interfered with root turn: bound=%q res=%+v", boundSession, res)
+	}
+}
+
+func TestRunNormalizedToolEditedFiles(t *testing.T) {
+	workDir := t.TempDir()
+	outsideDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(workDir, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(t.TempDir(), "link-work")
+	if err := os.Symlink(workDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	escapeLink := filepath.Join(workDir, "escape-link")
+	if err := os.Symlink(outsideDir, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf(`printf '%%s\n' '{"type":"item.completed","item":{"id":"f1","type":"file_change","changes":[{"path":%q},{"path":"./pkg/a.go"},{"path":%q},{"path":%q},{"path":"../outside.go"},{"path":"pkg/../../outside2.go"},{"path":"escape-link/secret.txt"},{"path":"escape-link/missing/../secret2.txt"},{"path":"."}]}}'
+printf '%%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Done"}}'
+printf '%%s\n' '{"type":"turn.completed"}'`,
+		filepath.Join(workDir, "pkg", "a.go"),
+		filepath.Join(linkDir, "sub", "b.go"),
+		filepath.Join(outsideDir, "temp.go"),
+	)
+	res := Run(context.Background(), RunParams{
+		ArtifactDir: t.TempDir(), WorkDir: workDir, WallTimeout: 5 * time.Second,
+		Driver: usageDriver{stubTurnDriver: stubTurnDriver{script: script}},
+	})
+	want := []string{"pkg/a.go", "sub/b.go"}
+	if res.ExecStatus != protocol.ExecCompleted || !slices.Equal(res.ToolEditedFiles, want) || res.HasFailedFileChange {
+		t.Fatalf("ToolEditedFiles = %v, HasFailedFileChange=%v, want %v (res=%+v)", res.ToolEditedFiles, res.HasFailedFileChange, want, res)
+	}
+
+	// Failed file_change is excluded from ToolEditedFiles and sets HasFailedFileChange;
+	// a subsequent succeeded retry on the same path clears HasFailedFileChange.
+	resFail := Run(context.Background(), RunParams{
+		ArtifactDir: t.TempDir(), WorkDir: workDir, WallTimeout: 5 * time.Second,
+		Driver: usageDriver{stubTurnDriver: stubTurnDriver{
+			script: `printf '%s\n' '{"type":"item.completed","item":{"id":"f1","type":"file_change","status":"failed","changes":[{"path":"pkg/fail.go"}]}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Failed patch"}}'
+printf '%s\n' '{"type":"turn.completed"}'`,
+		}},
+	})
+	if len(resFail.ToolEditedFiles) != 0 || !resFail.HasFailedFileChange {
+		t.Fatalf("failed file_change: ToolEditedFiles=%v HasFailedFileChange=%v", resFail.ToolEditedFiles, resFail.HasFailedFileChange)
+	}
+
+	resRetry := Run(context.Background(), RunParams{
+		ArtifactDir: t.TempDir(), WorkDir: workDir, WallTimeout: 5 * time.Second,
+		Driver: usageDriver{stubTurnDriver: stubTurnDriver{
+			script: `printf '%s\n' '{"type":"item.completed","item":{"id":"f1","type":"file_change","status":"failed","changes":[{"path":"pkg/retry.go"}]}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"f2","type":"file_change","status":"completed","changes":[{"path":"pkg/retry.go"}]}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Retried OK"}}'
+printf '%s\n' '{"type":"turn.completed"}'`,
+		}},
+	})
+	if !slices.Equal(resRetry.ToolEditedFiles, []string{"pkg/retry.go"}) || resRetry.HasFailedFileChange {
+		t.Fatalf("retried file_change: ToolEditedFiles=%v HasFailedFileChange=%v", resRetry.ToolEditedFiles, resRetry.HasFailedFileChange)
+	}
+
+	resEmptyFail := Run(context.Background(), RunParams{
+		ArtifactDir: t.TempDir(), WorkDir: workDir, WallTimeout: 5 * time.Second,
+		Driver: usageDriver{stubTurnDriver: stubTurnDriver{
+			script: `printf '%s\n' '{"type":"item.completed","item":{"id":"f1","type":"file_change","status":"failed","changes":[]}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Failed empty patch"}}'
+printf '%s\n' '{"type":"turn.completed"}'`,
+		}},
+	})
+	if len(resEmptyFail.ToolEditedFiles) != 0 || !resEmptyFail.HasFailedFileChange {
+		t.Fatalf("empty failed file_change: ToolEditedFiles=%v HasFailedFileChange=%v", resEmptyFail.ToolEditedFiles, resEmptyFail.HasFailedFileChange)
+	}
+}
+
+func TestDetachedPipeHelper(t *testing.T) {
+	pidFile := os.Getenv("FORKEEP_TEST_DETACHED_PID_FILE")
+	if pidFile == "" {
+		return
+	}
+	if os.Getenv("FORKEEP_TEST_DETACHED_GRANDCHILD") == "1" {
+		time.Sleep(10 * time.Second)
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		os.Exit(2)
+	}
+	cmd := exec.Command(exe, "-test.run=^TestDetachedPipeHelper$")
+	cmd.Env = append(os.Environ(), "FORKEEP_TEST_DETACHED_GRANDCHILD=1")
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		os.Exit(3)
+	}
+	_ = os.WriteFile(pidFile, []byte(strconv.Itoa(cmd.Process.Pid)), 0o600)
+	fmt.Println("MSG")
+	fmt.Println("TURN_DONE")
+	os.Exit(0)
+}
+
+type detachedPipeDriver struct {
+	stubTurnDriver
+	exe     string
+	pidFile string
+}
+
+func (d detachedPipeDriver) BuildCommand(driver.LaunchSpec) (driver.CommandSpec, error) {
+	return driver.CommandSpec{
+		Binary: d.exe,
+		Args:   []string{"-test.run=^TestDetachedPipeHelper$"},
+		Env:    []string{"FORKEEP_TEST_DETACHED_PID_FILE=" + d.pidFile},
+	}, nil
+}
+
+type stdinPromptDriver struct {
+	stubTurnDriver
+	stdin string
+}
+
+func (d stdinPromptDriver) BuildCommand(driver.LaunchSpec) (driver.CommandSpec, error) {
+	return driver.CommandSpec{Binary: "sh", Args: []string{"-c", d.script}, Stdin: d.stdin}, nil
+}
+
+func TestRunDiagnosticsStdinForcedPipeCloseAndArtifactWarnings(t *testing.T) {
+	// 1. AwakeDurationSec derives from the monotonic awake clock, not wall time.
+	resAwake := runWithAwakeClock(context.Background(), RunParams{
+		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(),
+		Driver: stubTurnDriver{script: "echo MSG; echo TURN_DONE"},
+	}, func() time.Duration { return 42 * time.Second })
+	if resAwake.ExecStatus != protocol.ExecCompleted || resAwake.AwakeDurationSec != 42 || !resAwake.HasStarted {
+		t.Fatalf("expected AwakeDurationSec=42 from awake clock, got %+v", resAwake)
+	}
+
+	// 2. StderrLines, StallWarningCount, callbacks, and ExitSignal.
+	var maxStderr, maxStall atomic.Int32
+	resStall := Run(context.Background(), RunParams{
+		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(),
+		IdleWarnAfter: 80 * time.Millisecond, IdleTimeout: 500 * time.Millisecond, WallTimeout: 5 * time.Second,
+		OnStderrLine:   func(n int) { maxStderr.Store(int32(n)) },
+		OnStallWarning: func(n int) { maxStall.Store(int32(n)) },
+		Driver:         stubTurnDriver{script: `printf 'e1\ne2\ne3\n' >&2; sleep 0.22; echo MSG; echo TURN_DONE`},
+	})
+	if resStall.ExecStatus != protocol.ExecCompleted || resStall.StderrLines != 3 || maxStderr.Load() != 3 ||
+		resStall.StallWarningCount < 1 || maxStall.Load() < 1 {
+		t.Fatalf("expected stderr_lines=3 and stall_warning_count>=1, got %+v (cb stderr=%d stall=%d)", resStall, maxStderr.Load(), maxStall.Load())
+	}
+
+	resSig := Run(context.Background(), RunParams{
+		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), WallTimeout: 5 * time.Second,
+		Driver: stubTurnDriver{script: "kill -KILL $$"},
+	})
+	if resSig.ExecStatus != protocol.ExecCrashed || resSig.ExitSignal != "SIGKILL" {
+		t.Fatalf("expected ExitSignal=SIGKILL, got %+v", resSig)
+	}
+
+	// 3. Stdin short-write / EPIPE: must NOT mask real provider stderr error, and exit-0 without turn.completed marks StdinTruncated + OutputIncomplete.
+	bigStdin := strings.Repeat("prompt-data-", 64*1024) // >768 KiB exceeds kernel pipe buffer
+	resEpipeErr := Run(context.Background(), RunParams{
+		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), WallTimeout: 5 * time.Second,
+		Driver: stdinPromptDriver{
+			stubTurnDriver: stubTurnDriver{script: `echo "provider auth failed" >&2; exit 1`},
+			stdin:          bigStdin,
+		},
+	})
+	if resEpipeErr.ExecStatus != protocol.ExecCrashed || resEpipeErr.ErrorMessage != "provider auth failed" ||
+		!resEpipeErr.StdinTruncated || !resEpipeErr.OutputIncomplete {
+		t.Fatalf("expected provider stderr preserved over EPIPE with OutputIncomplete, got %+v", resEpipeErr)
+	}
+
+	resEpipeExit0 := Run(context.Background(), RunParams{
+		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), WallTimeout: 5 * time.Second,
+		Driver: stdinPromptDriver{
+			stubTurnDriver: stubTurnDriver{script: `echo MSG; exit 0`},
+			stdin:          bigStdin,
+		},
+	})
+	if resEpipeExit0.ExecStatus != protocol.ExecCompleted || !resEpipeExit0.StdinTruncated || !resEpipeExit0.OutputIncomplete ||
+		!strings.Contains(resEpipeExit0.ErrorMessage, "stdin delivery incomplete") {
+		t.Fatalf("expected exit-0 stdin short-write without turn.completed to flag StdinTruncated+OutputIncomplete, got %+v", resEpipeExit0)
+	}
+
+	// 4. Forced pipe close when a detached grandchild holds stdout open sets OutputIncomplete=true.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
+	t.Cleanup(func() {
+		if raw, rerr := os.ReadFile(pidFile); rerr == nil {
+			if pid, perr := strconv.Atoi(strings.TrimSpace(string(raw))); perr == nil && pid > 0 {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	})
+	resPipe := Run(context.Background(), RunParams{
+		ArtifactDir:      t.TempDir(),
+		WorkDir:          t.TempDir(),
+		WallTimeout:      5 * time.Second,
+		pipeGraceTimeout: 50 * time.Millisecond,
+		pipeDrainTimeout: 100 * time.Millisecond,
+		Driver:           detachedPipeDriver{exe: exe, pidFile: pidFile},
+	})
+	if resPipe.ExecStatus != protocol.ExecCompleted || !resPipe.OutputIncomplete {
+		t.Fatalf("expected forced pipe-close to mark OutputIncomplete=true, got %+v", resPipe)
+	}
+
+	// 5. Artifact write failures log a one-time warning without blocking pipe draining.
+	artWarn := t.TempDir()
+	for _, blocked := range []string{"prompt.txt", "final_message.md"} {
+		if err := os.Mkdir(filepath.Join(artWarn, blocked), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var warnLogs bytes.Buffer
+	resWarn := Run(context.Background(), RunParams{
+		DispatchID:  "disp_art_warn",
+		ArtifactDir: artWarn,
+		WorkDir:     t.TempDir(),
+		WallTimeout: 5 * time.Second,
+		LogWriter:   &warnLogs,
+		Driver:      stubTurnDriver{script: "echo MSG; echo TURN_DONE"},
+	})
+	logText := warnLogs.String()
+	if resWarn.ExecStatus != protocol.ExecCompleted || resWarn.LastMessage == "" ||
+		strings.Count(logText, "artifact_write_failed dispatch=disp_art_warn file=prompt.txt") != 1 ||
+		strings.Count(logText, "artifact_write_failed dispatch=disp_art_warn file=final_message.md") != 1 {
+		t.Fatalf("expected one-time artifact write warnings without blocking completion: res=%+v logs=%q", resWarn, logText)
 	}
 }
