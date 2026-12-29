@@ -567,10 +567,17 @@ func truncateRunes(s string, maxRunes int) string {
 	return string(runes[:maxRunes])
 }
 
-func readPagedLines(path string, cursor int64, limit int) ([]string, int64, bool, error) {
+type pagedLinesResult struct {
+	lines          []string
+	nextCursor     int64
+	hasMore        bool
+	incompleteTail bool
+}
+
+func readPagedLines(path string, cursor int64, limit int, allowIncompleteTail bool) (pagedLinesResult, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, cursor, false, err
+		return pagedLinesResult{nextCursor: cursor}, err
 	}
 	defer f.Close()
 	r := bufio.NewReaderSize(f, 64*1024)
@@ -578,24 +585,42 @@ func readPagedLines(path string, cursor int64, limit int) ([]string, int64, bool
 	for idx := int64(0); ; idx++ {
 		line, err := r.ReadString('\n')
 		if err != nil && !errors.Is(err, io.EOF) {
-			return nil, cursor, false, err
+			return pagedLinesResult{nextCursor: cursor}, err
 		}
-		if errors.Is(err, io.EOF) && line == "" {
-			return out, cursor + int64(len(out)), false, nil
+		eof := errors.Is(err, io.EOF)
+		if eof && line == "" {
+			return pagedLinesResult{lines: out, nextCursor: cursor + int64(len(out))}, nil
+		}
+		if eof && !strings.HasSuffix(line, "\n") && !allowIncompleteTail {
+			// While the dispatch is still writable, hold back an unterminated trailing line
+			// so long (>64 KiB) chunks are never emitted half-written and skipped on the next page.
+			return pagedLinesResult{
+				lines:          out,
+				nextCursor:     cursor + int64(len(out)),
+				hasMore:        false,
+				incompleteTail: idx >= cursor,
+			}, nil
 		}
 		line = strings.TrimRight(line, "\r\n")
 		if idx < cursor {
-			if errors.Is(err, io.EOF) {
-				return out, cursor + int64(len(out)), false, nil
+			if eof {
+				return pagedLinesResult{lines: out, nextCursor: cursor}, nil
 			}
 			continue
 		}
 		if len(out) == limit {
-			return out, cursor + int64(limit), true, nil
+			return pagedLinesResult{
+				lines:      out,
+				nextCursor: cursor + int64(len(out)),
+				hasMore:    true,
+			}, nil
 		}
 		out = append(out, line)
-		if errors.Is(err, io.EOF) {
-			return out, cursor + int64(len(out)), false, nil
+		if eof {
+			return pagedLinesResult{
+				lines:      out,
+				nextCursor: cursor + int64(len(out)),
+			}, nil
 		}
 	}
 }

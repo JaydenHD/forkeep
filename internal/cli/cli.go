@@ -45,8 +45,8 @@ Orchestration:
 Operator & Daemon:
   version, --version, -v            Print the CLI version
   ps                                List tasks, latest dispatches, and active status
-  logs <dispatch_id> [-f | --raw] [--cursor N] [--limit N] [--json]
-                                    Page events or stdout, or follow live events
+  logs <dispatch_id> [-f | --raw | --stderr] [--cursor N] [--limit N] [--json]
+                                    Page events, stdout, or stderr, or follow live events
   gc                                Reclaim clean expired worktrees, or closed dispatch logs with --artifacts
   daemon <serve|status|stop|restart> Manage local background daemon
   install-skill                     Install global SKILL.md discovery stub
@@ -264,6 +264,17 @@ func (f *singleStringFlag) Set(v string) error {
 	return nil
 }
 
+func unconfirmedStopNextSteps(dispatchID, taskID string) []string {
+	check := "Inspect task and process status with `forkeep ps --json` before reusing the workspace or closing the task."
+	if taskID != "" {
+		check = fmt.Sprintf("Inspect task %s with `forkeep ps --json` before reusing the workspace or closing it.", taskID)
+	}
+	return []string{
+		check,
+		fmt.Sprintf("Retry `forkeep stop %s` or terminate the lingering process group manually if it remains active.", dispatchID),
+	}
+}
+
 func (c *command) stop() int {
 	var req protocol.StopRequest
 	c.StringVar(&req.Reason, "reason", "", "stop reason")
@@ -276,11 +287,23 @@ func (c *command) stop() int {
 	if err := c.client.Call(context.Background(), "/v1/stop", &req, &resp); err != nil {
 		return c.fail(err)
 	}
-	code := c.output(resp, "Stopped %s (exec=%s confirmed=%v)\n", resp.DispatchID, resp.ExecStatus, resp.Confirmed)
-	if !resp.Confirmed {
-		return 1
+	if !resp.Confirmed && len(resp.NextSteps) == 0 {
+		resp.NextSteps = unconfirmedStopNextSteps(resp.DispatchID, resp.TaskID)
 	}
-	return code
+	if c.asJSON {
+		code := c.success(resp)
+		if !resp.Confirmed {
+			return 1
+		}
+		return code
+	}
+	if resp.Confirmed {
+		fmt.Fprintf(c.stdout, "Stopped %s (exec=%s confirmed=true)\n", resp.DispatchID, resp.ExecStatus)
+		return 0
+	}
+	fmt.Fprintf(c.stdout, "Stop requested; process exit unconfirmed for %s (exec=%s confirmed=false)\n", resp.DispatchID, resp.ExecStatus)
+	c.printNextSteps(resp.NextSteps)
+	return 1
 }
 
 func (c *command) bindSingleTarget(name string, flagVal *singleStringFlag) error {
@@ -708,6 +731,7 @@ func (c *command) logs() int {
 	var req protocol.LogsRequest
 	follow := c.Bool("f", false, "follow normalized events")
 	c.BoolVar(&req.Raw, "raw", false, "read raw stdout")
+	c.BoolVar(&req.Stderr, "stderr", false, "read raw stderr")
 	c.Int64Var(&req.Cursor, "cursor", 0, "line cursor")
 	c.IntVar(&req.Limit, "limit", 50, "max lines")
 	pos, err := c.parsePositionals()
@@ -715,10 +739,16 @@ func (c *command) logs() int {
 		return c.parseError(err)
 	}
 	if len(pos) != 1 {
-		return c.invalid("Usage: forkeep logs <dispatch_id> [-f | --raw] [--cursor N] [--limit N] [--json]")
+		return c.invalid("Usage: forkeep logs <dispatch_id> [-f | --raw | --stderr] [--cursor N] [--limit N] [--json]")
+	}
+	if req.Raw && req.Stderr {
+		return c.invalid("--raw and --stderr cannot be combined; choose one stream.")
 	}
 	if *follow && req.Raw {
 		return c.invalid("-f streams normalized events and cannot be combined with --raw.")
+	}
+	if *follow && req.Stderr {
+		return c.invalid("-f streams normalized events and cannot be combined with --stderr.")
 	}
 	if *follow && c.flagSet("cursor", "limit") {
 		return c.invalid("-f streams all live events and cannot be combined with --cursor or --limit.")
@@ -730,7 +760,11 @@ func (c *command) logs() int {
 		}
 		return 0
 	}
-	return runRPC(c, req, func(resp protocol.LogsResponse) {
+	capability := ""
+	if req.Stderr {
+		capability = "logs_stderr"
+	}
+	return callRPC(c, "/v1/logs", capability, req, func(resp protocol.LogsResponse) {
 		if resp.Note != "" {
 			fmt.Fprintf(c.stderr, "note: %s\n", resp.Note)
 		}
@@ -1028,11 +1062,37 @@ func (c *command) daemon(paths config.Paths) int {
 		}
 		return 0
 	case "status":
-		h, err := c.client.Health(ctx)
+		probeCtx, cancel := context.WithTimeout(ctx, daemonStatusProbeTimeout)
+		h, err := c.client.Health(probeCtx)
+		cancel()
 		if err != nil {
 			cliVersion := version.Current()
-			return c.output(map[string]any{"running": false, "socket": paths.SocketPath, "cli_version": cliVersion},
-				"forkeepd: stopped (socket %s) cli_version=%s\n", paths.SocketPath, cliVersion)
+			kind := daemon.ClassifyProbeError(err)
+			if kind == daemon.ProbeNotRunning {
+				return c.output(map[string]any{"running": false, "socket": paths.SocketPath, "cli_version": cliVersion},
+					"forkeepd: stopped (socket %s) cli_version=%s\n", paths.SocketPath, cliVersion)
+			}
+			code := "daemon_unreachable"
+			nextSteps := []string{
+				"Inspect " + paths.DaemonLog + " and verify permissions or health of " + paths.SocketPath + ".",
+			}
+			if kind == daemon.ProbeAccessDenied {
+				code = "sandbox_access_denied"
+				nextSteps = []string{
+					"Re-run with host Unix socket access or check permissions on " + paths.SocketPath + ".",
+				}
+			}
+			return c.fail(&protocol.ErrorBody{
+				Code:    code,
+				Message: fmt.Sprintf("forkeepd: unreachable (%s, socket %s): %v", kind, paths.SocketPath, err),
+				Data: map[string]any{
+					"status":      "unreachable",
+					"reason":      string(kind),
+					"socket":      paths.SocketPath,
+					"cli_version": cliVersion,
+				},
+				NextSteps: nextSteps,
+			})
 		}
 		cliVersion, mismatch, steps := checkVersion(h.Version, nil)
 		if c.asJSON {
@@ -1104,6 +1164,8 @@ func (c *command) stopDaemon(ctx context.Context, paths config.Paths, force bool
 }
 
 const daemonStopWaitTimeout = 26 * time.Second
+
+var daemonStatusProbeTimeout = 2 * time.Second
 
 func (c *command) waitDaemonStopped(ctx context.Context, paths config.Paths, timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)

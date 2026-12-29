@@ -156,7 +156,7 @@ func Serve(ctx context.Context, paths config.Paths) error {
 			Version:      version.Current(),
 			UptimeSec:    eng.UptimeSec(),
 			Active:       eng.ActiveCount(),
-			Capabilities: []string{"service_tier", "effective_timeouts", "if_dispatch"},
+			Capabilities: []string{"service_tier", "effective_timeouts", "if_dispatch", "logs_stderr"},
 		})
 	}))
 	mux.HandleFunc("/v1/shutdown", touch(func(w http.ResponseWriter, r *http.Request) {
@@ -246,7 +246,7 @@ func Serve(ctx context.Context, paths config.Paths) error {
 			if page.HasMore {
 				continue
 			}
-			if !follow || page.ExecStatus.IsTerminal() {
+			if !follow || (page.ExecStatus.IsTerminal() && !page.IncompleteTail) {
 				return
 			}
 		live:
@@ -354,23 +354,98 @@ func Serve(ctx context.Context, paths config.Paths) error {
 	return err
 }
 
+type ProbeErrorKind string
+
+const (
+	ProbeNotRunning   ProbeErrorKind = "not_running"
+	ProbeAccessDenied ProbeErrorKind = "access_denied"
+	ProbeTimeout      ProbeErrorKind = "timeout"
+	ProbeUnhealthy    ProbeErrorKind = "unhealthy"
+)
+
+func ClassifyProbeError(err error) ProbeErrorKind {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) || errors.Is(err, os.ErrPermission) {
+		return ProbeAccessDenied
+	}
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED) {
+		return ProbeNotRunning
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return ProbeTimeout
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return ProbeTimeout
+	}
+	return ProbeUnhealthy
+}
+
+var (
+	socketProbeTimeout = 300 * time.Millisecond
+	dialUnixSocket     = func(path string, timeout time.Duration) (net.Conn, error) {
+		return net.DialTimeout("unix", path, timeout)
+	}
+	daemonStartTimeout = 5 * time.Second
+	healthProbeTimeout = 1500 * time.Millisecond
+	flockRetryInterval = 25 * time.Millisecond
+)
+
 func removeStaleSocket(sockPath string) error {
-	fi, err := os.Lstat(sockPath)
+	fi1, err := os.Lstat(sockPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if fi.Mode()&os.ModeSocket == 0 {
-		return fmt.Errorf("refusing to overwrite non-socket path %s (mode %s)", sockPath, fi.Mode())
+	if fi1.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("refusing to overwrite non-socket path %s (mode %s)", sockPath, fi1.Mode())
 	}
-	conn, err := net.DialTimeout("unix", sockPath, 300*time.Millisecond)
+	if err := probeStaleSocketRefused(sockPath); err != nil {
+		return err
+	}
+	fi2, err := os.Lstat(sockPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if fi2.Mode()&os.ModeSocket == 0 || !os.SameFile(fi1, fi2) {
+		return fmt.Errorf("socket path %s changed concurrently during stale-socket check; refusing to remove", sockPath)
+	}
+	if err := probeStaleSocketRefused(sockPath); err != nil {
+		return err
+	}
+	fi3, err := os.Lstat(sockPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if fi3.Mode()&os.ModeSocket == 0 || !os.SameFile(fi1, fi3) {
+		return fmt.Errorf("socket path %s changed concurrently before removal; refusing to remove", sockPath)
+	}
+	if err := os.Remove(sockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func probeStaleSocketRefused(sockPath string) error {
+	conn, err := dialUnixSocket(sockPath, socketProbeTimeout)
 	if err == nil {
 		_ = conn.Close()
 		return fmt.Errorf("daemon already listening on %s", sockPath)
 	}
-	return os.Remove(sockPath)
+	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) {
+		return nil
+	}
+	return fmt.Errorf("refusing to remove socket %s (%s): %w", sockPath, ClassifyProbeError(err), err)
 }
 
 func handlePS(eng *engine.Engine) http.HandlerFunc {
@@ -573,21 +648,83 @@ func (c *Client) EnsureStarted(ctx context.Context) error {
 	return err
 }
 
-func (c *Client) ensureStartedHealth(ctx context.Context) (protocol.HealthCheckResponse, error) {
-	h, err := c.Health(ctx)
-	if err == nil {
-		return h, nil
+func withBoundedDeadline(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if d <= 0 {
+		return context.WithCancel(ctx)
 	}
-	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
-		return h, &protocol.ErrorBody{
+	if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= d {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, d)
+}
+
+func (c *Client) healthProbe(ctx context.Context, maxDuration time.Duration) (protocol.HealthCheckResponse, error) {
+	pctx, cancel := withBoundedDeadline(ctx, maxDuration)
+	defer cancel()
+	return c.Health(pctx)
+}
+
+func acquireFlock(ctx context.Context, f *os.File) error {
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		timer := time.NewTimer(flockRetryInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func (c *Client) probeErrorToBody(err error) *protocol.ErrorBody {
+	switch ClassifyProbeError(err) {
+	case ProbeNotRunning:
+		return nil
+	case ProbeAccessDenied:
+		return &protocol.ErrorBody{
 			Code:    "sandbox_access_denied",
 			Message: fmt.Sprintf("Permission denied dialing %s (sandbox blocked Unix socket access).", c.paths.SocketPath),
 			NextSteps: []string{
 				"Do not spawn another daemon; re-run with host socket access or return results directly in your final message.",
 			},
 		}
+	case ProbeTimeout:
+		return &protocol.ErrorBody{
+			Code:      "daemon_unavailable",
+			Message:   fmt.Sprintf("Daemon health probe timed out on %s: %v", c.paths.SocketPath, err),
+			NextSteps: []string{"Inspect " + c.paths.DaemonLog + " or run `forkeep daemon status`."},
+		}
+	default:
+		return &protocol.ErrorBody{
+			Code:      "daemon_unavailable",
+			Message:   fmt.Sprintf("Daemon on %s is unhealthy: %v", c.paths.SocketPath, err),
+			NextSteps: []string{"Inspect " + c.paths.DaemonLog + " or run `forkeep daemon status`."},
+		}
 	}
-	h, err = c.startDaemon(ctx)
+}
+
+func (c *Client) ensureStartedHealth(ctx context.Context) (protocol.HealthCheckResponse, error) {
+	startCtx, cancel := withBoundedDeadline(ctx, daemonStartTimeout)
+	defer cancel()
+
+	h, err := c.healthProbe(startCtx, healthProbeTimeout)
+	if err == nil {
+		return h, nil
+	}
+	if body := c.probeErrorToBody(err); body != nil {
+		return h, body
+	}
+	h, err = c.startDaemon(startCtx)
 	var body *protocol.ErrorBody
 	if err == nil || errors.As(err, &body) {
 		return h, err
@@ -608,14 +745,19 @@ func (c *Client) startDaemon(ctx context.Context) (protocol.HealthCheckResponse,
 		return protocol.HealthCheckResponse{}, fmt.Errorf("open daemon lock: %w", err)
 	}
 	defer lockFile.Close()
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+	if err := acquireFlock(ctx, lockFile); err != nil {
 		return protocol.HealthCheckResponse{}, fmt.Errorf("flock daemon lock: %w", err)
 	}
 	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
 
 	// Double-check after acquiring lock in case another CLI started it concurrently.
-	if h, err := c.Health(ctx); err == nil {
+	if h, err := c.healthProbe(ctx, healthProbeTimeout); err == nil {
 		return h, nil
+	} else if body := c.probeErrorToBody(err); body != nil {
+		return protocol.HealthCheckResponse{}, body
+	}
+	if err := ctx.Err(); err != nil {
+		return protocol.HealthCheckResponse{}, err
 	}
 	if _, err := config.Load(c.paths); err != nil {
 		return protocol.HealthCheckResponse{}, &protocol.ErrorBody{
@@ -637,6 +779,9 @@ func (c *Client) startDaemon(ctx context.Context) (protocol.HealthCheckResponse,
 		return protocol.HealthCheckResponse{}, err
 	}
 	defer logFile.Close()
+	if err := ctx.Err(); err != nil {
+		return protocol.HealthCheckResponse{}, err
+	}
 
 	cmd := exec.Command(exe, "daemon", "serve")
 	cmd.Stdout = logFile
@@ -651,14 +796,31 @@ func (c *Client) startDaemon(ctx context.Context) (protocol.HealthCheckResponse,
 	}
 	_ = cmd.Process.Release()
 
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if h, err := c.Health(ctx); err == nil {
+	var lastErr error
+	probeCap := min(healthProbeTimeout, 500*time.Millisecond)
+	for {
+		if h, err := c.healthProbe(ctx, probeCap); err == nil {
 			return h, nil
+		} else {
+			lastErr = err
 		}
-		time.Sleep(25 * time.Millisecond)
+		if ctx.Err() != nil {
+			if lastErr != nil {
+				return protocol.HealthCheckResponse{}, fmt.Errorf("daemon failed to become healthy within deadline (%v; see %s)", lastErr, c.paths.DaemonLog)
+			}
+			return protocol.HealthCheckResponse{}, fmt.Errorf("daemon failed to become healthy within deadline (see %s)", c.paths.DaemonLog)
+		}
+		timer := time.NewTimer(flockRetryInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			if lastErr != nil {
+				return protocol.HealthCheckResponse{}, fmt.Errorf("daemon failed to become healthy within deadline (%v; see %s)", lastErr, c.paths.DaemonLog)
+			}
+			return protocol.HealthCheckResponse{}, fmt.Errorf("daemon failed to become healthy within deadline (see %s)", c.paths.DaemonLog)
+		case <-timer.C:
+		}
 	}
-	return protocol.HealthCheckResponse{}, fmt.Errorf("daemon failed to become healthy within 5s (see %s)", c.paths.DaemonLog)
 }
 
 func (c *Client) Call(ctx context.Context, path string, req any, out any) error {
@@ -671,9 +833,13 @@ func (c *Client) CallWithCapability(ctx context.Context, capability, path string
 		return err
 	}
 	if !slices.Contains(h.Capabilities, capability) {
+		flagName := strings.ReplaceAll(capability, "_", "-")
+		if capability == "logs_stderr" {
+			flagName = "stderr"
+		}
 		return &protocol.ErrorBody{
 			Code:      "daemon_outdated",
-			Message:   fmt.Sprintf("Running forkeepd does not support --%s.", strings.ReplaceAll(capability, "_", "-")),
+			Message:   fmt.Sprintf("Running forkeepd does not support --%s.", flagName),
 			NextSteps: []string{"Wait for active dispatches to finish, then run `forkeep daemon restart` and retry."},
 		}
 	}

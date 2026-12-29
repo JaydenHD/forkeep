@@ -1116,6 +1116,79 @@ func resolveCumulativeUsage(current, prev *protocol.TokenUsage) (delta, total *p
 	return &d, &tot
 }
 
+const (
+	maxRecentActions          = 5
+	maxRecentActionBytes      = 256
+	maxRecentActionsTotalByte = 1024
+)
+
+func appendRecentAction(existing []string, rawText string) []string {
+	action := supervisor.CollapseAndTruncateUTF8(rawText, maxRecentActionBytes)
+	if action == "" {
+		return existing
+	}
+	combined := make([]string, 0, min(len(existing)+1, maxRecentActions))
+	if len(existing) >= maxRecentActions {
+		combined = append(combined, existing[len(existing)-(maxRecentActions-1):]...)
+	} else {
+		combined = append(combined, existing...)
+	}
+	combined = append(combined, action)
+	return boundRecentActions(combined)
+}
+
+func boundRecentActions(actions []string) []string {
+	if len(actions) == 0 {
+		return nil
+	}
+	if len(actions) > maxRecentActions {
+		actions = actions[len(actions)-maxRecentActions:]
+	}
+	total := 2 // "[]"
+	keepFrom := len(actions)
+	for i := len(actions) - 1; i >= 0; i-- {
+		entrySize := encodedJSONSize(actions[i])
+		sep := 0
+		if keepFrom < len(actions) {
+			sep = 1
+		}
+		if keepFrom < len(actions) && total+sep+entrySize > maxRecentActionsTotalByte {
+			break
+		}
+		total += sep + entrySize
+		keepFrom = i
+	}
+	out := make([]string, len(actions)-keepFrom)
+	copy(out, actions[keepFrom:])
+	return out
+}
+
+func (e *Engine) isDispatchWriterActive(dispatchID string) bool {
+	e.mu.Lock()
+	ap := e.active[dispatchID]
+	e.mu.Unlock()
+	if ap == nil {
+		return false
+	}
+	select {
+	case <-ap.done:
+		return false
+	default:
+		return true
+	}
+}
+
+func unconfirmedStopNextSteps(dispatchID, taskID string) []string {
+	check := "Inspect task and process status with `forkeep ps --json` before reusing the workspace or closing the task."
+	if taskID != "" {
+		check = fmt.Sprintf("Inspect task %s with `forkeep ps --json` before reusing the workspace or closing it.", taskID)
+	}
+	return []string{
+		check,
+		fmt.Sprintf("Retry `forkeep stop %s` or terminate the lingering process group manually if it remains active.", dispatchID),
+	}
+}
+
 func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp protocol.Dispatch, launchSpec driver.LaunchSpec,
 	wallTimeout, idleTimeout time.Duration, disableIdleTimeout bool, idleWarnAfter time.Duration) {
 	launchSpec.WorkDir = task.WorktreePath
@@ -1171,10 +1244,7 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 				}
 				if ev.Kind == protocol.EventToolCall && ev.ToolPhase != protocol.ToolPhaseCompleted && ev.Text != "" {
 					ap.mu.Lock()
-					ap.recentActions = append(ap.recentActions, ev.Text)
-					if len(ap.recentActions) > 5 {
-						ap.recentActions = ap.recentActions[len(ap.recentActions)-5:]
-					}
+					ap.recentActions = appendRecentAction(ap.recentActions, ev.Text)
 					ap.mu.Unlock()
 				}
 				e.publishLogEvent(disp.ID, ev)
@@ -1307,10 +1377,16 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 				OutputIncomplete:     res.OutputIncomplete,
 			}
 		}
+		var reportTruncated bool
 		if report != nil && len(report.Summary) > supervisor.MaxSummaryBytes {
 			report.Summary = supervisor.TruncateSummary(report.Summary)
+			reportTruncated = true
 		}
-		if report != nil && archiveMsg != "" && (len(archiveMsg) > supervisor.MaxSummaryBytes || summaryReplaced) {
+		if report != nil && len(report.Question) > supervisor.MaxQuestionBytes {
+			report.Question = supervisor.TruncateQuestion(report.Question)
+			reportTruncated = true
+		}
+		if report != nil && archiveMsg != "" && (reportTruncated || len(archiveMsg) > supervisor.MaxSummaryBytes || summaryReplaced) {
 			path := filepath.Join(disp.ArtifactDir, "final_message.md")
 			if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && info.Size() == int64(len(archiveMsg)) {
 				report.FinalMessagePath = path
@@ -1374,7 +1450,11 @@ func (e *Engine) stopLocked(ctx context.Context, dispatchID, reason string) (pro
 	if stopped {
 		e.notifyWaiters(d.ID)
 	}
-	return protocol.StopResponse{DispatchID: d.ID, TaskID: d.TaskID, ExecStatus: d.ExecStatus, Confirmed: confirmed}, nil
+	resp := protocol.StopResponse{DispatchID: d.ID, TaskID: d.TaskID, ExecStatus: d.ExecStatus, Confirmed: confirmed}
+	if !confirmed {
+		resp.NextSteps = unconfirmedStopNextSteps(d.ID, d.TaskID)
+	}
+	return resp, nil
 }
 
 func (e *Engine) CloseTask(ctx context.Context, req protocol.CloseRequest) (protocol.CloseResponse, error) {

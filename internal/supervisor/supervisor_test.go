@@ -697,6 +697,8 @@ func TestRunErrorPrecedenceAndRecovery(t *testing.T) {
 
 func TestRunTruncatedFailurePreservation(t *testing.T) {
 	msg := strings.Repeat("\u20ac", 1700) + " Request violates our usage policy"
+	headMsg := "Request violates our usage policy " + strings.Repeat("\u20ac", 1700)
+	overRingHeadMsg := "Request violates our usage policy " + strings.Repeat("x", maxStderrTailBytes+2048)
 	const policy, denied = protocol.FailureSafetyPolicy, protocol.FailurePermissionDenied
 	codex := `{"type":"turn.failed","error":{"message":"` + msg + `"}}`
 	agy := `{"event":"result","result":{"status":"ERROR","error":"` + msg + `"`
@@ -704,13 +706,16 @@ func TestRunTruncatedFailurePreservation(t *testing.T) {
 		agent, line string
 		status      protocol.ExecStatus
 		want        protocol.FailureKind
+		stderrTail  bool
 	}{
-		{"codex", codex, protocol.ExecCrashed, policy},
-		{"codex", codex, protocol.ExecTimedOut, policy},
-		{"codex", `{"type":"turn.failed"}'; echo '` + msg + `' >&2; true '`, protocol.ExecCrashed, policy},
-		{"agy", agy + `}}`, protocol.ExecCrashed, policy},
-		{"agy", agy + `,"denied_actions":["command"]}}`, protocol.ExecCrashed, denied},
-		{"agy", agy + `,"denied_actions":["command"]}}`, protocol.ExecTimedOut, denied},
+		{"codex", codex, protocol.ExecCrashed, policy, false},
+		{"codex", codex, protocol.ExecTimedOut, policy, false},
+		{"codex", `{"type":"turn.failed"}'; echo '` + msg + `' >&2; true '`, protocol.ExecCrashed, policy, true},
+		{"codex", `{"type":"turn.failed"}'; echo '` + headMsg + `' >&2; true '`, protocol.ExecCrashed, policy, false},
+		{"codex", `{"type":"turn.failed"}'; echo '` + overRingHeadMsg + `' >&2; true '`, protocol.ExecCrashed, policy, false},
+		{"agy", agy + `}}`, protocol.ExecCrashed, policy, false},
+		{"agy", agy + `,"denied_actions":["command"]}}`, protocol.ExecCrashed, denied, false},
+		{"agy", agy + `,"denied_actions":["command"]}}`, protocol.ExecTimedOut, denied, false},
 	} {
 		script, timeout := "echo '"+tc.line+"'", 5*time.Second
 		if tc.status == protocol.ExecTimedOut {
@@ -722,9 +727,15 @@ func TestRunTruncatedFailurePreservation(t *testing.T) {
 		}
 		res := Run(context.Background(), RunParams{Driver: drv, ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), WallTimeout: timeout})
 		kind, retry := protocol.ClassifyFailure(res.ExecStatus, tc.agent, res.ErrorMessage)
+		hasNotice := strings.HasSuffix(res.ErrorMessage, summaryTruncationNotice)
+		hasPrefix := strings.HasPrefix(res.ErrorMessage, protocol.SafetyPolicyRejectedPrefix) == (tc.want == policy)
+		if tc.stderrTail {
+			// Tail-truncated stderr preserves the policy phrase at the end directly.
+			hasNotice = strings.HasPrefix(res.ErrorMessage, stderrTruncationNotice)
+			hasPrefix = strings.Contains(res.ErrorMessage, "violates our usage policy")
+		}
 		if res.ExecStatus != tc.status || kind != tc.want || retry == nil || *retry ||
-			!utf8.ValidString(res.ErrorMessage) || !strings.HasSuffix(res.ErrorMessage, summaryTruncationNotice) ||
-			strings.HasPrefix(res.ErrorMessage, protocol.SafetyPolicyRejectedPrefix) != (tc.want == policy) ||
+			!utf8.ValidString(res.ErrorMessage) || !hasNotice || !hasPrefix ||
 			(tc.want == policy && len(res.ErrorMessage) > MaxSummaryBytes) ||
 			(tc.status == protocol.ExecTimedOut && !strings.Contains(res.ErrorMessage, "wall timeout after provider error: ")) {
 			t.Errorf("%s %s: want %s, got %s/%s: %.120s", tc.agent, tc.status, tc.want, res.ExecStatus, kind, res.ErrorMessage)
@@ -971,5 +982,97 @@ func TestRunDiagnosticsStdinForcedPipeCloseAndArtifactWarnings(t *testing.T) {
 		strings.Count(logText, "artifact_write_failed dispatch=disp_art_warn file=prompt.txt") != 1 ||
 		strings.Count(logText, "artifact_write_failed dispatch=disp_art_warn file=final_message.md") != 1 {
 		t.Fatalf("expected one-time artifact write warnings without blocking completion: res=%+v logs=%q", resWarn, logText)
+	}
+}
+
+func TestCollapseAndTruncateUTF8AndQuestion(t *testing.T) {
+	if got := CollapseAndTruncateUTF8("  bash:\n\t  echo   hi \r\n ", 64); got != "bash: echo hi" {
+		t.Fatalf("CollapseAndTruncateUTF8 whitespace = %q", got)
+	}
+	longUTF8 := "cmd: " + strings.Repeat("中", 120)
+	got := CollapseAndTruncateUTF8(longUTF8, 256)
+	if len(got) > 256 || !utf8.ValidString(got) || !strings.HasSuffix(got, "...") {
+		t.Fatalf("CollapseAndTruncateUTF8 utf8: len=%d valid=%v got=%q", len(got), utf8.ValidString(got), got)
+	}
+	// Non-whitespace control bytes (e.g. ANSI escape) must be stripped so JSON encoding cannot explode.
+	if ctrl := CollapseAndTruncateUTF8("bash: \x1b[31merr\x1b[0m\x00", 256); ctrl != "bash: [31merr[0m" {
+		t.Fatalf("CollapseAndTruncateUTF8 control strip = %q", ctrl)
+	}
+
+	longQ := strings.Repeat("问", 500) // 1500 bytes > MaxQuestionBytes (1024)
+	gotQ := TruncateQuestion(longQ)
+	if len(gotQ) > MaxQuestionBytes || !utf8.ValidString(gotQ) || !strings.Contains(gotQ, "final_message_path") {
+		t.Fatalf("TruncateQuestion: len=%d valid=%v got=%q", len(gotQ), utf8.ValidString(gotQ), gotQ)
+	}
+}
+
+func TestStderrTailBufferPreservesFinalErrorLine(t *testing.T) {
+	// Emit >12 KiB of early stderr noise across multiple lines (including multi-byte UTF-8)
+	// followed by a distinct final error line, and verify the true tail is preserved.
+	res := Run(context.Background(), RunParams{
+		TaskID:      "task_stderr_tail",
+		DispatchID:  "disp_stderr_tail",
+		ArtifactDir: t.TempDir(),
+		WorkDir:     t.TempDir(),
+		Driver: stubDriver{
+			script: `python3 -c 'import sys; sys.stderr.write(("噪声日志line " + "x"*200 + "\n")*60); sys.stderr.write("FATAL: final root cause line\n")'; exit 1`,
+		},
+		WallTimeout: 10 * time.Second,
+		IdleTimeout: 10 * time.Second,
+	})
+	if res.ExecStatus != protocol.ExecCrashed {
+		t.Fatalf("expected crashed, got %+v", res)
+	}
+	if !utf8.ValidString(res.ErrorMessage) {
+		t.Fatalf("expected valid UTF-8 error message, got %q", res.ErrorMessage)
+	}
+	if !strings.Contains(res.ErrorMessage, "FATAL: final root cause line") {
+		t.Fatalf("expected stderr tail to preserve final error line, got %q", res.ErrorMessage)
+	}
+	if !strings.Contains(res.ErrorMessage, "truncated at 4 KiB") || !strings.Contains(res.ErrorMessage, "raw.stderr.log") {
+		t.Fatalf("expected stderr truncation notice, got %q", res.ErrorMessage)
+	}
+}
+
+func TestStderrPolicyEvidenceResetOnRecovery(t *testing.T) {
+	// A nonterminal policy line on stderr followed by a non-commentary recovery message
+	// and a subsequent unrelated crash (>8 KiB diagnostic stderr + exit 1) must classify
+	// as process_crashed (retryable=true), not stale safety_policy.
+	syncDir := t.TempDir()
+	recoveredGate := filepath.Join(syncDir, "recovered")
+	crashGate := filepath.Join(syncDir, "crash")
+	script := fmt.Sprintf(`echo "Request violates our usage policy" >&2
+while [ ! -f %q ]; do sleep 0.01; done
+echo MSG
+while [ ! -f %q ]; do sleep 0.01; done
+python3 -c 'import sys; sys.stderr.write(("unrelated diag " + "y"*200 + "\n")*50); sys.stderr.write("FATAL: unrelated OOM crash\n")'
+exit 1`, recoveredGate, crashGate)
+
+	res := Run(context.Background(), RunParams{
+		TaskID:      "task_stderr_recover",
+		DispatchID:  "disp_stderr_recover",
+		ArtifactDir: t.TempDir(),
+		WorkDir:     t.TempDir(),
+		Driver:      stubDriver{script: script},
+		WallTimeout: 10 * time.Second,
+		IdleTimeout: 10 * time.Second,
+		OnStderrLine: func(n int) {
+			if n == 1 {
+				_ = os.WriteFile(recoveredGate, nil, 0o600)
+			}
+		},
+		OnEvent: func(ev protocol.NormalizedEvent) {
+			if ev.Kind == protocol.EventMessage {
+				_ = os.WriteFile(crashGate, nil, 0o600)
+			}
+		},
+	})
+	kind, retry := protocol.ClassifyFailure(res.ExecStatus, "codex", res.ErrorMessage)
+	if res.ExecStatus != protocol.ExecCrashed || kind != protocol.FailureProcessCrashed || retry == nil || !*retry {
+		t.Fatalf("expected process_crashed (retryable=true) after recovery, got status=%s kind=%s retry=%v err=%q",
+			res.ExecStatus, kind, retry, res.ErrorMessage)
+	}
+	if !strings.Contains(res.ErrorMessage, "FATAL: unrelated OOM crash") {
+		t.Fatalf("expected unrelated crash tail preserved, got %q", res.ErrorMessage)
 	}
 }

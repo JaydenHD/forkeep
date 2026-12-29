@@ -19,7 +19,7 @@
 
 `forkeep version`, `forkeep --version`, and `forkeep -v` print the CLI version without contacting the daemon. Use `forkeep version --json` for `result.version`. A link-time `-X github.com/QuakeWang/forkeep/internal/version.Version=...` override takes precedence over the Go module version. The module version, including Go 1.24+ pseudo-versions and any `+dirty` suffix, takes precedence over the VCS revision. Only when the module version is empty or `(devel)` does Forkeep use `0.1.0-dev+<revision>` (up to 12 revision characters) with a `-dirty` suffix for local changes. Without a revision it falls back to `0.1.0`.
 
-`forkeep daemon status` checks the socket without starting the daemon. `forkeep doctor` starts it on demand and checks agent CLIs and writable directories. Both commands compare `cli_version` with the running `daemon_version`. A mismatch sets `version_mismatch` to `true` and adds a restart hint to `next_steps`. Wait for active dispatches to finish, then run `forkeep daemon restart`. A version check never restarts the daemon automatically.
+`forkeep daemon status` checks the socket without starting the daemon. When the socket is absent or refuses connections it reports `stopped`; on permission, timeout, or protocol/health errors it exits non-zero and reports `unreachable` instead of `stopped`. `forkeep doctor` starts it on demand and checks agent CLIs and writable directories. Both commands compare `cli_version` with the running `daemon_version`. A mismatch sets `version_mismatch` to `true` and adds a restart hint to `next_steps`. Wait for active dispatches to finish, then run `forkeep daemon restart`. A version check never restarts the daemon automatically.
 
 `forkeep doctor --json` includes a read-only `result.storage` summary across repositories. It checks only the log files eligible for the default 24-hour [artifact cleanup](#recovery-and-cleanup), without walking worktrees or dependency directories.
 
@@ -61,10 +61,10 @@ If a natural-language model query contains conflicting effort tokens or a token 
   - `needs_clarification`: worker stopped with a `QUESTION:` line; answer it with `forkeep send`.
   - `blocked`: worker could not proceed due to missing prerequisites, permissions, or conflicting requirements.
   - `unreported`: returned when `exec_status` is `running`, `timed_out`, `stopped`, `crashed`, or `start_failed`. A `completed` dispatch also returns `unreported` if the final message is empty, if the worker exited after emitting only progress/commentary text without a final answer or turn completion (partial text is preserved in `final_message.md`), if stdin delivery was truncated without clean completion, or if `forkeep` skipped a stdout event larger than 16 MiB after the last parsed message.
-- Responses whose summary exceeds 4 KiB are archived in full to `final_message.md` (`final_message_path` is included when the archive is written and verified), and `changed_files` in `WorkerReport` is capped at 30 entries (`changed_files_total` is included when truncated; use `forkeep diff --task <id|name> --stat --json` for the complete `changed_files` list, while patch output from `forkeep diff` is capped at 64 KiB).
+- Responses whose summary exceeds 4 KiB (or whose `QUESTION:` exceeds 1 KiB) are archived in full to `final_message.md` (`final_message_path` is included when the archive is written and verified), and `changed_files` in `WorkerReport` is capped at 30 entries (`changed_files_total` is included when truncated; use `forkeep diff --task <id|name> --stat --json` for the complete `changed_files` list, while patch output from `forkeep diff` is capped at 64 KiB).
 - Edit reports include diff attribution and workspace diff status: `diff_scope` (`workspace_since_task_base` when computed against the task base, which includes pre-existing dirty files in a shared workspace), `diff_state` (`ok`, `partial`, `unavailable`, or `skipped`), `tool_edited_files` / `tool_edited_files_total` (repo-relative paths observed from structured provider file-change events, such as Codex `file_change`), and `edit_evidence` (`provider_events`, `partial`, or `unavailable`).
 - Runtime and delivery diagnostics are surfaced on `WorkerReport` (and live on running `wait --json` items where applicable): `awake_duration_sec` (monotonic awake seconds excluding OS sleep), `stderr_lines`, `stall_warning_count`, `exit_signal`, and `output_incomplete`.
-- `ps --json` is compact by default (omitting embedded `report` payloads while including live `recent_actions` for running workers). Pass `--verbose` to include full latest reports, or call `forkeep wait <name> --json` to inspect one task's latest report.
+- `ps --json` is compact by default (skipping `report` decoding while including bounded live `recent_actions` — up to 5 recent actions, <= 256 bytes each, <= 1 KiB serialized total — for running workers, also surfaced in `wait --json`). Pass `--verbose` to include full latest reports, or call `forkeep wait <name> --json` to inspect one task's latest report.
 - `wait` and `ps --json` include `resume_command` once a task is `dormant` (with no active dispatch), its workspace exists, and a session is bound, so a human can open it in the native interactive CLI. While a task is still running, wait for it to settle or run `forkeep stop <dispatch_id>` (checking `confirmed=true`) before taking over.
 
 ### Steering, promoting, and retrying
@@ -82,10 +82,11 @@ If a natural-language model query contains conflicting effort tokens or a token 
 ```bash
 forkeep logs "$dispatch_id" --cursor 0 --limit 50 --json
 forkeep logs "$dispatch_id" --raw
+forkeep logs "$dispatch_id" --stderr
 forkeep logs "$dispatch_id" -f --json
 ```
 
-A page contains normalized events or, with `--raw`, raw stdout lines. Advance using `result.next_cursor` while `result.has_more` is `true`. Default page size is `50` (maximum `200`). Following with `-f` replays normalized events and streams new ones until the dispatch settles. In follow mode, `--json` emits one event per line; other JSON commands return an `ok` envelope with `result` or `error`.
+A page contains normalized events or, with `--raw` / `--stderr`, raw stdout / stderr lines (`--raw`, `--stderr`, and `-f` are mutually exclusive). Advance using `result.next_cursor` while `result.has_more` is `true`. Default page size is `50` (maximum `200`). Structured pages enforce a ~64 KiB serialized byte budget while always advancing by at least one event (`preview_truncated: true` and `truncated: true` on an oversized event preview; full archives on disk remain intact). While a dispatch is running, unterminated trailing lines are held back (`incomplete_tail: true`) rather than advancing past half-written lines; once terminal, a final non-newline-terminated line is consumed once. Malformed lines in `events.ndjson` are reported via `malformed_lines`. Following with `-f` replays normalized events and streams new ones until the dispatch settles. In follow mode, `--json` emits one event per line; other JSON commands return an `ok` envelope with `result` or `error`.
 
 ## Recovery and cleanup
 
@@ -101,7 +102,7 @@ forkeep gc --artifacts --older-than 7d --dry-run
 forkeep daemon status
 ```
 
-- `stop` targets a dispatch's POSIX process group and exits non-zero if `confirmed` is `false`. Check `confirmed` before reusing the workspace, and wait for the last dispatch to settle before closing.
+- `stop` targets a dispatch's POSIX process group and exits non-zero if `confirmed` is `false`. When process exit is unconfirmed, text output reports `Stop requested; process exit unconfirmed ...` and both text and JSON include recovery `next_steps`. Check `confirmed` before reusing the workspace, and wait for the last dispatch to settle before closing.
 - Closing is permanent. `--cleanup-worktree` refuses dirty worktrees and unmerged commits by default.
 - By default, bulk `close` permanently closes `dormant` in-place (`--worktree current`) tasks across all repositories (both `readonly` and `edit`). `--cwd .` scopes `--older-than` to the current repository, and combining `--older-than` with `--missing-workspace` requires both conditions to match.
 - Review `forkeep gc --dry-run` before running `gc`. Worktree age starts at the latest update to any task using the same physical worktree path, including `current` tasks and symlink aliases. Close `current` tasks with `close --older-than` and `new_worktree` tasks with `close` or worktree `gc`.

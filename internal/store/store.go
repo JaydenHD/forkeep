@@ -208,6 +208,10 @@ const dispatchColumns = `id, task_id, seq_no, kind, depth, agent_id, resolved_mo
 	provider_session_id, pid, pgid, exec_status, work_outcome, delta_injected, artifact_dir, report_json, exit_code,
 	error_message, last_activity_at, started_at, ended_at, effective_wall_timeout_sec, effective_idle_timeout_sec`
 
+const dispatchColumnsNoReport = `id, task_id, seq_no, kind, depth, agent_id, resolved_model, resolved_effort, resolved_service_tier, sandbox_policy,
+	provider_session_id, pid, pgid, exec_status, work_outcome, delta_injected, artifact_dir, '', exit_code,
+	error_message, last_activity_at, started_at, ended_at, effective_wall_timeout_sec, effective_idle_timeout_sec`
+
 type scanner interface{ Scan(...any) error }
 
 func scanTask(row scanner, extra ...any) (protocol.Task, error) {
@@ -650,7 +654,7 @@ func (s *Store) RecentDispatchStatuses(ctx context.Context, taskID string, limit
 	return out, rows.Err()
 }
 
-func (s *Store) ListTasksWithLatestDispatch(ctx context.Context, repoRoot string, openOnly bool, limit int) ([]protocol.PSTaskSummary, int, error) {
+func (s *Store) ListTasksWithLatestDispatch(ctx context.Context, repoRoot string, openOnly, includeReport bool, limit int) ([]protocol.PSTaskSummary, int, error) {
 	if limit < 0 {
 		return nil, 0, fmt.Errorf("invalid limit %d: must be >= 0", limit)
 	}
@@ -703,9 +707,13 @@ func (s *Store) ListTasksWithLatestDispatch(ctx context.Context, repoRoot string
 	}
 	_ = rows.Close()
 
+	cols := dispatchColumnsNoReport
+	if includeReport {
+		cols = dispatchColumns
+	}
 	out := make([]protocol.PSTaskSummary, 0, len(tasks))
 	for _, t := range tasks {
-		d, err := scanDispatch(tx.QueryRowContext(ctx, "SELECT "+dispatchColumns+" FROM dispatches WHERE task_id = ? ORDER BY seq_no DESC LIMIT 1", t.ID))
+		d, err := scanDispatch(tx.QueryRowContext(ctx, "SELECT "+cols+" FROM dispatches WHERE task_id = ? ORDER BY seq_no DESC LIMIT 1", t.ID))
 		if errors.Is(err, ErrNotFound) {
 			out = append(out, protocol.PSTaskSummary{Task: t})
 			continue

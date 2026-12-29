@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 	"github.com/QuakeWang/forkeep/internal/config"
 	"github.com/QuakeWang/forkeep/internal/protocol"
 	"github.com/QuakeWang/forkeep/internal/store"
+	"github.com/QuakeWang/forkeep/internal/supervisor"
 	"github.com/QuakeWang/forkeep/internal/version"
 	"github.com/QuakeWang/forkeep/internal/workspace"
 )
@@ -324,7 +326,67 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 	}, anySettled, nil
 }
 
+const (
+	defaultLogsPageMaxBytes = 64 * 1024
+	logEventPreviewNotice   = "... [truncated to fit 64 KiB logs page; inspect raw.stdout.log or `forkeep logs --raw`]"
+)
+
+func encodedJSONSize(v any) int {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return 0
+	}
+	return max(0, buf.Len()-1)
+}
+
+func truncateLogEventForBudget(ev protocol.NormalizedEvent, budget int) protocol.NormalizedEvent {
+	ev.Truncated = true
+	if len(ev.Raw) > 0 {
+		ev.Raw = nil
+		if encodedJSONSize(ev) <= budget {
+			return ev
+		}
+	}
+	if ev.Text == "" {
+		return ev
+	}
+	base := ev
+	base.Text = ""
+	maxTextBytes := budget - encodedJSONSize(base)
+	if maxTextBytes <= 0 {
+		ev.Text = ""
+		return ev
+	}
+	orig := ev.Text
+	ev.Text = supervisor.TruncateUTF8(orig, maxTextBytes, logEventPreviewNotice)
+	if encodedJSONSize(ev) <= budget {
+		return ev
+	}
+	lo, hi := 0, maxTextBytes
+	best := ""
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		ev.Text = supervisor.TruncateUTF8(orig, mid, logEventPreviewNotice)
+		if encodedJSONSize(ev) <= budget {
+			best = ev.Text
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	ev.Text = best
+	return ev
+}
+
 func (e *Engine) Logs(ctx context.Context, req protocol.LogsRequest) (protocol.LogsResponse, error) {
+	if req.Raw && req.Stderr {
+		return protocol.LogsResponse{}, &protocol.ErrorBody{
+			Code:    "invalid_argument",
+			Message: "--raw and --stderr cannot be combined.",
+		}
+	}
 	d, err := e.store.GetDispatch(ctx, req.DispatchID)
 	if errors.Is(err, store.ErrNotFound) {
 		return protocol.LogsResponse{}, notFoundErr("dispatch", req.DispatchID)
@@ -336,27 +398,61 @@ func (e *Engine) Logs(ctx context.Context, req protocol.LogsRequest) (protocol.L
 		req.Limit = 50
 	}
 	name := "events.ndjson"
-	if req.Raw {
+	switch {
+	case req.Raw:
 		name = "raw.stdout.log"
+	case req.Stderr:
+		name = "raw.stderr.log"
 	}
-	lines, next, more, err := readPagedLines(filepath.Join(d.ArtifactDir, name), max(0, req.Cursor), req.Limit)
+	cursor := max(0, req.Cursor)
+	allowIncompleteTail := d.ExecStatus.IsTerminal() && !e.isDispatchWriterActive(d.ID)
+	paged, err := readPagedLines(filepath.Join(d.ArtifactDir, name), cursor, req.Limit, allowIncompleteTail)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return protocol.LogsResponse{}, &protocol.ErrorBody{Code: "read_failed", Message: err.Error()}
 	}
-	resp := protocol.LogsResponse{DispatchID: d.ID, ExecStatus: d.ExecStatus, NextCursor: next, HasMore: more}
+	resp := protocol.LogsResponse{
+		DispatchID:     d.ID,
+		ExecStatus:     d.ExecStatus,
+		NextCursor:     paged.nextCursor,
+		HasMore:        paged.hasMore,
+		IncompleteTail: paged.incompleteTail,
+	}
 	if errors.Is(err, os.ErrNotExist) && d.ExecStatus.IsTerminal() {
 		resp.Note = "Log file is not present on disk (may have been reclaimed by `forkeep gc --artifacts` or never written)."
 	}
-	if req.Raw {
-		resp.RawLines = lines
-	} else {
-		for _, line := range lines {
-			var ev protocol.NormalizedEvent
-			if json.Unmarshal([]byte(line), &ev) == nil {
-				resp.Events = append(resp.Events, ev)
-			}
-		}
+	if req.Raw || req.Stderr {
+		resp.RawLines = paged.lines
+		return resp, nil
 	}
+	usedBytes := 2 // JSON array brackets "[]"
+	var consumed int64
+	for i, line := range paged.lines {
+		var ev protocol.NormalizedEvent
+		if json.Unmarshal([]byte(line), &ev) != nil {
+			resp.MalformedLines++
+			consumed = int64(i + 1)
+			continue
+		}
+		evSize := encodedJSONSize(ev)
+		sep := 0
+		if len(resp.Events) > 0 {
+			sep = 1
+		}
+		if len(resp.Events) > 0 && usedBytes+sep+evSize > defaultLogsPageMaxBytes {
+			resp.HasMore = true
+			resp.IncompleteTail = false
+			break
+		}
+		if usedBytes+evSize > defaultLogsPageMaxBytes {
+			ev = truncateLogEventForBudget(ev, defaultLogsPageMaxBytes-usedBytes)
+			evSize = encodedJSONSize(ev)
+			resp.PreviewTruncated = true
+		}
+		resp.Events = append(resp.Events, ev)
+		usedBytes += sep + evSize
+		consumed = int64(i + 1)
+	}
+	resp.NextCursor = cursor + consumed
 	return resp, nil
 }
 
@@ -397,7 +493,7 @@ func (e *Engine) PS(ctx context.Context, cwd string, openOnly, verbose bool, lim
 		}
 		repoRoot = root
 	}
-	tasks, total, err := e.store.ListTasksWithLatestDispatch(ctx, repoRoot, openOnly, limit)
+	tasks, total, err := e.store.ListTasksWithLatestDispatch(ctx, repoRoot, openOnly, verbose, limit)
 	if err != nil {
 		return protocol.PSResponse{}, err
 	}
@@ -412,9 +508,6 @@ func (e *Engine) PS(ctx context.Context, cwd string, openOnly, verbose bool, lim
 						tasks[i].RecentActions = snap.recentActions
 					}
 				}
-			}
-			if !verbose {
-				d.Report = nil
 			}
 		}
 		sessID := t.ProviderSessionID
