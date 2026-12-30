@@ -439,7 +439,7 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 					terminalErr = false
 					lastErr = ""
 					fallbackErr = ""
-					stderrTail.Reset()
+					stderrTail.ClearPolicyEvidence()
 				}
 			}
 		case protocol.EventError:
@@ -957,12 +957,28 @@ func (b *byteTailBuffer) ObserveLine(line []byte) {
 	b.mu.Unlock()
 }
 
-func (b *byteTailBuffer) Reset() {
+// ClearPolicyEvidence invalidates pre-recovery safety-policy evidence without
+// discarding unrelated diagnostic lines that may have raced ahead on stderr.
+func (b *byteTailBuffer) ClearPolicyEvidence() {
 	b.mu.Lock()
-	b.buf = b.buf[:0]
-	b.truncated = false
+	defer b.mu.Unlock()
 	b.safetyPolicy = false
-	b.mu.Unlock()
+	if len(b.buf) == 0 || !protocol.IsSafetyPolicyRejection(string(b.buf)) {
+		return
+	}
+	kept := b.buf[:0]
+	for rem := b.buf; len(rem) > 0; {
+		var seg []byte
+		if nl := bytes.IndexByte(rem, '\n'); nl >= 0 {
+			seg, rem = rem[:nl+1], rem[nl+1:]
+		} else {
+			seg, rem = rem, nil
+		}
+		if !protocol.IsSafetyPolicyRejection(string(seg)) {
+			kept = append(kept, seg...)
+		}
+	}
+	b.buf = kept
 }
 
 func (b *byteTailBuffer) Snapshot() (tail string, truncated, safetyPolicy bool) {

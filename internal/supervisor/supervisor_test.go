@@ -1104,4 +1104,48 @@ exit 1`, recoveredGate, crashGate, tc.postCrashCmd)
 			}
 		})
 	}
+
+	// Force stderr consumption before stdout processes the recovery event (synchronization barrier):
+	// recovery must invalidate stale policy evidence without discarding unrelated crash diagnostics.
+	for _, tc := range []struct {
+		name      string
+		preCmd    string
+		waitLines int
+	}{
+		{
+			name:      "stderr_consumed_before_recovery",
+			preCmd:    `echo "real crash cause" >&2`,
+			waitLines: 1,
+		},
+		{
+			name:      "mixed_policy_and_diagnostic_before_recovery",
+			preCmd:    `echo "Request violates our usage policy" >&2; echo "real crash cause" >&2`,
+			waitLines: 2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gate := filepath.Join(t.TempDir(), "stderr-consumed")
+			script := fmt.Sprintf("%s\nwhile [ ! -f %q ]; do sleep 0.01; done\necho MSG\nexit 1", tc.preCmd, gate)
+			res := Run(context.Background(), RunParams{
+				TaskID:      "task_" + tc.name,
+				DispatchID:  "disp_" + tc.name,
+				ArtifactDir: t.TempDir(),
+				WorkDir:     t.TempDir(),
+				Driver:      stubDriver{script: script},
+				WallTimeout: 10 * time.Second,
+				IdleTimeout: 10 * time.Second,
+				OnStderrLine: func(n int) {
+					if n == tc.waitLines {
+						_ = os.WriteFile(gate, nil, 0o600)
+					}
+				},
+			})
+			kind, retry := protocol.ClassifyFailure(res.ExecStatus, "codex", res.ErrorMessage)
+			if res.ExecStatus != protocol.ExecCrashed || res.ErrorMessage != "real crash cause" ||
+				kind != protocol.FailureProcessCrashed || retry == nil || !*retry {
+				t.Fatalf("expected real crash cause preserved across recovery, got status=%s kind=%s retry=%v err=%q",
+					res.ExecStatus, kind, retry, res.ErrorMessage)
+			}
+		})
+	}
 }
