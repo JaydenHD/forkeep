@@ -330,7 +330,7 @@ func TestDormantCurrentTasks(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(closed, map[string]bool{"older": true, "a": true}) {
 		t.Fatalf("closed = %v, %v", closed, err)
 	}
-	rows, _, err := s.ListTasksWithLatestDispatch(ctx, "", false, protocol.DefaultPSLimit)
+	rows, _, err := s.ListTasksWithLatestDispatch(ctx, "", false, true, protocol.DefaultPSLimit)
 	if err != nil || len(rows) != len(ids) || rows[0].Task.ID != "recent" {
 		t.Fatalf("unexpected ps order: %v, %v", rows, err)
 	}
@@ -487,7 +487,7 @@ func TestListTasksWithLatestDispatchLimit(t *testing.T) {
 		}
 	}
 	for _, tc := range []struct{ limit, want int }{{50, 50}, {52, 52}, {0, 52}, {10, 10}} {
-		rows, total, err := s.ListTasksWithLatestDispatch(ctx, "", false, tc.limit)
+		rows, total, err := s.ListTasksWithLatestDispatch(ctx, "", false, true, tc.limit)
 		if err != nil || len(rows) != tc.want || total != 52 {
 			t.Fatalf("limit %d: got %d rows, total=%d, err=%v", tc.limit, len(rows), total, err)
 		}
@@ -497,18 +497,18 @@ func TestListTasksWithLatestDispatchLimit(t *testing.T) {
 			}
 		}
 	}
-	if _, _, err := s.ListTasksWithLatestDispatch(ctx, "", false, -1); err == nil {
+	if _, _, err := s.ListTasksWithLatestDispatch(ctx, "", false, true, -1); err == nil {
 		t.Fatal("negative limit accepted")
 	}
 	if _, err := s.db.ExecContext(ctx, "DELETE FROM dispatches WHERE task_id = 'task_51'"); err != nil {
 		t.Fatal(err)
 	}
-	rows, total, err := s.ListTasksWithLatestDispatch(ctx, "/repoA", true, 2)
+	rows, total, err := s.ListTasksWithLatestDispatch(ctx, "/repoA", true, true, 2)
 	if err != nil || total != 50 || len(rows) != 2 || rows[0].Task.ID != "task_51" || rows[0].LatestDispatch != nil ||
 		rows[1].LatestDispatch == nil || rows[1].LatestDispatch.ID != "disp_task_50" {
 		t.Fatalf("filtered rows=%+v, total=%d, err=%v", rows, total, err)
 	}
-	rows, total, err = s.ListTasksWithLatestDispatch(ctx, "/missing", true, 0)
+	rows, total, err = s.ListTasksWithLatestDispatch(ctx, "/missing", true, true, 0)
 	if err != nil || total != 0 || rows == nil || len(rows) != 0 {
 		t.Fatalf("empty rows=%#v, total=%d, err=%v", rows, total, err)
 	}
@@ -541,11 +541,11 @@ func TestTaskNamePartialUniquenessFiltersAndStopFencing(t *testing.T) {
 	}
 
 	// Repo-filtered listing only returns /repoB rows; openOnly hides closed task_a1 in /repoA.
-	rowsB, total, err := s.ListTasksWithLatestDispatch(ctx, "/repoB", false, 10)
+	rowsB, total, err := s.ListTasksWithLatestDispatch(ctx, "/repoB", false, true, 10)
 	if err != nil || total != 1 || len(rowsB) != 1 || rowsB[0].Task.ID != "task_b1" {
 		t.Fatalf("filtered list = %+v err=%v", rowsB, err)
 	}
-	rowsAOpen, total, err := s.ListTasksWithLatestDispatch(ctx, "/repoA", true, 10)
+	rowsAOpen, total, err := s.ListTasksWithLatestDispatch(ctx, "/repoA", true, true, 10)
 	if err != nil || total != 1 || len(rowsAOpen) != 1 || rowsAOpen[0].Task.ID != "task_a2" {
 		t.Fatalf("openOnly /repoA = %+v err=%v", rowsAOpen, err)
 	}
@@ -594,5 +594,29 @@ func TestTaskNamePartialUniquenessFiltersAndStopFencing(t *testing.T) {
 	tk, err = s.GetTask(ctx, "task_a2")
 	if err != nil || tk.Status != protocol.TaskDormant || tk.ActiveDispatchID != "" {
 		t.Fatalf("expected task dormant after ReleaseTaskDispatch, got %+v err=%v", tk, err)
+	}
+}
+
+func TestListTasksWithLatestDispatchCompactSkipsReportDecode(t *testing.T) {
+	ctx := context.Background()
+	s := openV1(t, filepath.Join(t.TempDir(), "state.db"))
+	defer s.Close()
+
+	task := protocol.Task{ID: "task_compact", RepoRoot: "/repo", Status: protocol.TaskDormant, UpdatedAt: 100}
+	d := protocol.Dispatch{ID: "disp_compact", TaskID: task.ID, SeqNo: 1, ExecStatus: protocol.ExecCompleted}
+	if err := s.CreateTaskAndDispatch(ctx, task, d, false); err != nil {
+		t.Fatal(err)
+	}
+	// Corrupt report_json directly in SQLite: compact mode must not scan or unmarshal it.
+	if _, err := s.db.ExecContext(ctx, "UPDATE dispatches SET report_json = '{not valid json' WHERE id = ?", d.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, total, err := s.ListTasksWithLatestDispatch(ctx, "", false, false, 10)
+	if err != nil || total != 1 || len(rows) != 1 || rows[0].LatestDispatch == nil || rows[0].LatestDispatch.Report != nil {
+		t.Fatalf("compact mode should skip report_json decoding: rows=%+v total=%d err=%v", rows, total, err)
+	}
+	if _, _, err := s.ListTasksWithLatestDispatch(ctx, "", false, true, 10); err == nil {
+		t.Fatal("verbose mode expected to fail decoding corrupted report_json")
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,7 +17,9 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
+	"unicode/utf8"
 
 	"github.com/QuakeWang/forkeep/internal/config"
 	"github.com/QuakeWang/forkeep/internal/driver"
@@ -2684,4 +2687,478 @@ type failingCatalogDriver struct {
 
 func (f failingCatalogDriver) ListModels(context.Context) ([]protocol.ModelInfo, error) {
 	return nil, f.listErr
+}
+func TestLogsLivePartialLineNotSkippedAndTerminalTailConsumedOnce(t *testing.T) {
+	ctx := context.Background()
+	eng, repo, _ := setupEngineTest(t)
+
+	artDir := filepath.Join(eng.paths.DispatchesDir, "disp_live_page")
+	if err := os.MkdirAll(artDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	task := protocol.Task{ID: "task_live_page", RepoRoot: repo, WorktreePath: repo, Status: protocol.TaskRunning, ActiveDispatchID: "disp_live_page", Mode: protocol.ModeReadonly}
+	disp := protocol.Dispatch{ID: "disp_live_page", TaskID: task.ID, SeqNo: 1, ArtifactDir: artDir, ExecStatus: protocol.ExecRunning}
+	if err := eng.store.CreateTaskAndDispatch(ctx, task, disp, false); err != nil {
+		t.Fatal(err)
+	}
+
+	rawPath := filepath.Join(artDir, "raw.stdout.log")
+	part1 := "first-line\n" + strings.Repeat("A", 65*1024)
+	if err := os.WriteFile(rawPath, []byte(part1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Phase 1: while running, emit only newline-terminated lines and do not advance cursor past partial line.
+	p1, err := eng.Logs(ctx, protocol.LogsRequest{DispatchID: disp.ID, Raw: true, Cursor: 0, Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(p1.RawLines, []string{"first-line"}) || p1.NextCursor != 1 || p1.HasMore || !p1.IncompleteTail {
+		t.Fatalf("phase 1: lines=%d next=%d more=%v incomplete=%v", len(p1.RawLines), p1.NextCursor, p1.HasMore, p1.IncompleteTail)
+	}
+	// Repeating from cursor=1 while still partial must keep cursor=1 and not emit half-line.
+	p1b, err := eng.Logs(ctx, protocol.LogsRequest{DispatchID: disp.ID, Raw: true, Cursor: p1.NextCursor, Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p1b.RawLines) != 0 || p1b.NextCursor != 1 || p1b.HasMore || !p1b.IncompleteTail {
+		t.Fatalf("phase 1b: lines=%d next=%d more=%v incomplete=%v", len(p1b.RawLines), p1b.NextCursor, p1b.HasMore, p1b.IncompleteTail)
+	}
+
+	// Phase 2: writer appends remainder of the >64 KiB line + newline + an unterminated final line.
+	part2 := strings.Repeat("B", 10*1024) + "\nfinal-no-newline"
+	f, err := os.OpenFile(rawPath, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(part2); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	wantBig := strings.Repeat("A", 65*1024) + strings.Repeat("B", 10*1024)
+	p2, err := eng.Logs(ctx, protocol.LogsRequest{DispatchID: disp.ID, Raw: true, Cursor: p1.NextCursor, Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p2.RawLines) != 1 || p2.RawLines[0] != wantBig || p2.NextCursor != 2 || p2.HasMore || !p2.IncompleteTail {
+		t.Fatalf("phase 2: len=%d match=%v next=%d more=%v incomplete=%v", len(p2.RawLines), len(p2.RawLines) == 1 && p2.RawLines[0] == wantBig, p2.NextCursor, p2.HasMore, p2.IncompleteTail)
+	}
+
+	// Phase 3: once dispatch is terminal, consume final non-newline-terminated line exactly once.
+	if _, err := eng.store.SettleDispatch(ctx, disp.ID, protocol.ExecCompleted, nil, nil, "", "", "", 0); err != nil {
+		t.Fatal(err)
+	}
+	p3, err := eng.Logs(ctx, protocol.LogsRequest{DispatchID: disp.ID, Raw: true, Cursor: p2.NextCursor, Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(p3.RawLines, []string{"final-no-newline"}) || p3.NextCursor != 3 || p3.HasMore || p3.IncompleteTail {
+		t.Fatalf("phase 3: lines=%q next=%d more=%v incomplete=%v", p3.RawLines, p3.NextCursor, p3.HasMore, p3.IncompleteTail)
+	}
+	p4, err := eng.Logs(ctx, protocol.LogsRequest{DispatchID: disp.ID, Raw: true, Cursor: p3.NextCursor, Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p4.RawLines) != 0 || p4.NextCursor != 3 || p4.HasMore {
+		t.Fatalf("phase 4 should be empty at EOF: lines=%q next=%d more=%v", p4.RawLines, p4.NextCursor, p4.HasMore)
+	}
+}
+
+func setupCompletedLogDispatch(t *testing.T) (*Engine, protocol.Dispatch) {
+	t.Helper()
+	ctx := context.Background()
+	eng, repo, _ := setupEngineTest(t)
+	task := protocol.Task{ID: "task_large", RepoRoot: repo, WorktreePath: repo, Status: protocol.TaskDormant}
+	disp := protocol.Dispatch{ID: "disp_large", TaskID: task.ID, SeqNo: 1, ArtifactDir: t.TempDir(), ExecStatus: protocol.ExecCompleted}
+	if err := eng.store.CreateTaskAndDispatch(ctx, task, disp, false); err != nil {
+		t.Fatal(err)
+	}
+	return eng, disp
+}
+
+func TestReplayLogsBatchesFullEvents(t *testing.T) {
+	eng, disp := setupCompletedLogDispatch(t)
+	f, err := os.Create(filepath.Join(disp.ArtifactDir, "events.ndjson"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	enc := json.NewEncoder(f)
+	sizes := []int{replayLogsPageMaxBytes + 1, replayLogsPageMaxBytes / 2, replayLogsPageMaxBytes / 2, 10}
+	for i, size := range sizes {
+		if err := enc.Encode(protocol.NormalizedEvent{Seq: int64(i + 1), Kind: protocol.EventMessage, Text: strings.Repeat("x", size)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req := protocol.LogsRequest{DispatchID: disp.ID, Limit: 200}
+	for _, next := range []int64{1, 2, 4} {
+		page, _, err := eng.ReplayLogs(context.Background(), req)
+		if err != nil || page.NextCursor != next || page.HasMore != (next < int64(len(sizes))) ||
+			page.PreviewTruncated || page.MalformedLines != 0 || int64(len(page.Events)) != next-req.Cursor {
+			t.Fatalf("cursor=%d next=%d count=%d more=%v err=%v", req.Cursor, page.NextCursor, len(page.Events), page.HasMore, err)
+		}
+		for i, ev := range page.Events {
+			index := int(req.Cursor) + i
+			if ev.Seq != int64(index+1) || ev.Truncated || len(ev.Text) != sizes[index] {
+				t.Fatalf("event %d: seq=%d truncated=%v size=%d", index, ev.Seq, ev.Truncated, len(ev.Text))
+			}
+		}
+		req.Cursor = page.NextCursor
+	}
+}
+
+func TestLogsCodexMessageNearStdoutLimit(t *testing.T) {
+	ctx := context.Background()
+	eng, disp := setupCompletedLogDispatch(t)
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "fake-codex")
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\nexec cat message.json\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const stdoutLimit = supervisor.MaxStdoutLineBytes
+	text := strings.Repeat("a", stdoutLimit-80)
+	raw := `{"type":"item.completed","item":{"type":"agent_message","text":"` + text + `"}}` + "\n"
+	if len(raw) > stdoutLimit {
+		t.Fatalf("fixture exceeds stdout limit: %d", len(raw))
+	}
+	if err := os.WriteFile(filepath.Join(dir, "message.json"), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res := supervisor.Run(ctx, supervisor.RunParams{
+		ArtifactDir: disp.ArtifactDir, WorkDir: dir, Driver: driver.CodexDriver{Binary: binary},
+		LaunchSpec: driver.LaunchSpec{Sandbox: protocol.SandboxReadonly},
+	})
+	if res.ExecStatus != protocol.ExecCompleted || res.SkippedOversizedStdout || res.LastMessage != text {
+		t.Fatalf("status=%s skipped=%v message bytes=%d", res.ExecStatus, res.SkippedOversizedStdout, len(res.LastMessage))
+	}
+	info, err := os.Stat(filepath.Join(disp.ArtifactDir, "events.ndjson"))
+	if err != nil || info.Size()-1 <= stdoutLimit {
+		t.Fatalf("expected normalized payload larger than stdout limit: info=%v err=%v", info, err)
+	}
+	req := protocol.LogsRequest{DispatchID: disp.ID}
+	replay, _, err := eng.ReplayLogs(ctx, req)
+	if err != nil || replay.MalformedLines != 0 || len(replay.Events) != 1 || replay.Events[0].Truncated || replay.Events[0].Text != text {
+		t.Fatalf("replay: malformed=%d events=%d err=%v", replay.MalformedLines, len(replay.Events), err)
+	}
+	page, err := eng.Logs(ctx, req)
+	if err != nil || page.MalformedLines != 0 || len(page.Events) != 1 || !page.PreviewTruncated ||
+		!page.Events[0].Truncated || encodedJSONSize(page.Events) > defaultLogsPageMaxBytes {
+		t.Fatalf("preview: malformed=%d events=%d err=%v", page.MalformedLines, len(page.Events), err)
+	}
+}
+
+func TestLogsOversizedMetadataAndRawLines(t *testing.T) {
+	ctx := context.Background()
+	eng, disp := setupCompletedLogDispatch(t)
+	ev := protocol.NormalizedEvent{Seq: 1, Timestamp: 42, Kind: protocol.EventToolCall, ToolID: strings.Repeat("x", 96<<10)}
+	data, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(disp.ArtifactDir, "events.ndjson"), append(data, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	page, err := eng.Logs(ctx, protocol.LogsRequest{DispatchID: disp.ID})
+	if err != nil || !page.PreviewTruncated || page.NextCursor != 1 || len(page.Events) != 1 ||
+		!page.Events[0].Truncated || page.Events[0].ToolID != "" || page.Events[0].Seq != ev.Seq ||
+		page.Events[0].Timestamp != ev.Timestamp || page.Events[0].Kind != ev.Kind || encodedJSONSize(page.Events) > defaultLogsPageMaxBytes {
+		t.Fatalf("metadata preview: size=%d cursor=%d err=%v", encodedJSONSize(page.Events), page.NextCursor, err)
+	}
+
+	large := strings.Repeat("\u754c", maxRawLogLineBytes/3+100)
+	contents := "first\n" + large + "\nafter\n"
+	for _, name := range []string{"raw.stdout.log", "raw.stderr.log"} {
+		path := filepath.Join(disp.ArtifactDir, name)
+		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		req := protocol.LogsRequest{DispatchID: disp.ID, Raw: name == "raw.stdout.log", Stderr: name == "raw.stderr.log"}
+		first, err := eng.Logs(ctx, req)
+		if err != nil || !slices.Equal(first.RawLines, []string{"first"}) || first.NextCursor != 1 || !first.HasMore || first.PreviewTruncated {
+			t.Fatalf("%s: first page cursor=%d err=%v", name, first.NextCursor, err)
+		}
+		req.Cursor = first.NextCursor
+		second, err := eng.Logs(ctx, req)
+		if err != nil || !second.PreviewTruncated || len(second.RawLines) != 1 || second.NextCursor != 2 || !second.HasMore {
+			t.Fatalf("%s: second page cursor=%d err=%v", name, second.NextCursor, err)
+		}
+		line := second.RawLines[0]
+		if len(line) > maxRawLogLineBytes || !utf8.ValidString(line) || !strings.HasSuffix(line, rawLogPreviewNotice) ||
+			!strings.HasPrefix(large, strings.TrimSuffix(line, rawLogPreviewNotice)) {
+			t.Fatalf("%s: invalid preview, size=%d", name, len(line))
+		}
+		req.Cursor = second.NextCursor
+		last, err := eng.Logs(ctx, req)
+		if err != nil || !slices.Equal(last.RawLines, []string{"after"}) || last.NextCursor != 3 || last.HasMore || last.PreviewTruncated {
+			t.Fatalf("%s: skipped history cursor=%d err=%v", name, last.NextCursor, err)
+		}
+		if data, err := os.ReadFile(path); err != nil || string(data) != contents {
+			t.Fatalf("%s archive changed: %v", name, err)
+		}
+	}
+}
+
+func TestReadLogPageStopsAtEventBudget(t *testing.T) {
+	data, err := json.Marshal(protocol.NormalizedEvent{Kind: protocol.EventMessage, Text: strings.Repeat("x", 36<<10)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := io.MultiReader(strings.NewReader(strings.Repeat(string(data)+"\n", 2)), iotest.ErrReader(errors.New("read beyond page")))
+	var page protocol.LogsResponse
+	if err := readLogPage(src, protocol.LogsRequest{Limit: 200}, false, defaultLogsPageMaxBytes, true, &page); err != nil ||
+		len(page.Events) != 1 || page.NextCursor != 1 || !page.HasMore || page.IncompleteTail {
+		t.Fatalf("early stop: events=%d cursor=%d more=%v err=%v", len(page.Events), page.NextCursor, page.HasMore, err)
+	}
+}
+
+func TestReadLogPageAccountsForUTF8Replacement(t *testing.T) {
+	// Both lines fit separately. Replacing the invalid byte puts the pair over budget.
+	first := strings.Repeat("a", maxRawLogsPageBytes-2)
+	input := first + "\n\xffx\n"
+	req := protocol.LogsRequest{Stderr: true, Limit: 2}
+	var page protocol.LogsResponse
+	if err := readLogPage(strings.NewReader(input), req, true, defaultLogsPageMaxBytes, true, &page); err != nil ||
+		!slices.Equal(page.RawLines, []string{first}) || page.NextCursor != 1 || !page.HasMore || page.PreviewTruncated {
+		t.Fatalf("first page: cursor=%d more=%v truncated=%v err=%v", page.NextCursor, page.HasMore, page.PreviewTruncated, err)
+	}
+	page = protocol.LogsResponse{NextCursor: page.NextCursor}
+	if err := readLogPage(strings.NewReader(input), req, true, defaultLogsPageMaxBytes, true, &page); err != nil ||
+		!slices.Equal(page.RawLines, []string{"\uFFFDx"}) || page.NextCursor != 2 || page.HasMore || page.PreviewTruncated {
+		t.Fatalf("second page: cursor=%d more=%v truncated=%v err=%v", page.NextCursor, page.HasMore, page.PreviewTruncated, err)
+	}
+}
+
+func TestReadLogPageOversizedWritableTail(t *testing.T) {
+	input := strings.Repeat("x", maxRawLogLineBytes+1)
+	for _, cursor := range []int64{0, 1} {
+		page := protocol.LogsResponse{NextCursor: cursor}
+		err := readLogPage(strings.NewReader(input), protocol.LogsRequest{Raw: true, Limit: 1}, false, defaultLogsPageMaxBytes, true, &page)
+		if err != nil || page.IncompleteTail != (cursor == 0) || page.NextCursor != cursor || page.HasMore || page.PreviewTruncated || len(page.RawLines) != 0 {
+			t.Fatalf("cursor=%d incomplete=%v next=%d err=%v", cursor, page.IncompleteTail, page.NextCursor, err)
+		}
+	}
+}
+
+func TestTruncateLogEventForBudgetEscapedText(t *testing.T) {
+	const chunk = "\"\\\n\u754c"
+	ev := protocol.NormalizedEvent{Kind: protocol.EventMessage, Text: strings.Repeat(chunk, 100)}
+	base := protocol.NormalizedEvent{Kind: ev.Kind, Truncated: true}
+	withMetadata := ev
+	withMetadata.ProviderSessionID = strings.Repeat("s", 100)
+	if got := truncateLogEventForBudget(withMetadata, encodedJSONSize(base)); !reflect.DeepEqual(got, base) {
+		t.Fatalf("expected minimal preview when metadata exceeds budget, got %+v", got)
+	}
+	for _, tc := range []struct {
+		name  string
+		want  string
+		spare int
+	}{
+		{"empty", "", 0},
+		{"split_rune_without_notice", chunk[:3], 2},
+		{"escaped_without_notice", strings.Repeat(chunk, 8), 1},
+		{"notice_only", logEventPreviewNotice, 0},
+		{"split_rune_with_notice", chunk[:3] + logEventPreviewNotice, 2},
+		{"escaped_with_notice", chunk + logEventPreviewNotice, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := base
+			want.Text = tc.want
+			budget := encodedJSONSize(want) + tc.spare
+			got := truncateLogEventForBudget(ev, budget)
+			if size := encodedJSONSize(got); size > budget || !utf8.ValidString(got.Text) || !got.Truncated || got.Text != tc.want {
+				t.Fatalf("size=%d budget=%d truncated=%v text=%q, want %q", size, budget, got.Truncated, got.Text, tc.want)
+			}
+		})
+	}
+}
+
+func TestLogsMalformedNDJSONPageByteBudgetAndStderr(t *testing.T) {
+	ctx := context.Background()
+	eng, repo, _ := setupEngineTest(t)
+
+	artDir := filepath.Join(eng.paths.DispatchesDir, "disp_budget")
+	if err := os.MkdirAll(artDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	task := protocol.Task{ID: "task_budget", RepoRoot: repo, WorktreePath: repo, Status: protocol.TaskDormant, Mode: protocol.ModeReadonly}
+	disp := protocol.Dispatch{ID: "disp_budget", TaskID: task.ID, SeqNo: 1, ArtifactDir: artDir, ExecStatus: protocol.ExecCompleted}
+	if err := eng.store.CreateTaskAndDispatch(ctx, task, disp, false); err != nil {
+		t.Fatal(err)
+	}
+
+	ev1, _ := json.Marshal(protocol.NormalizedEvent{Seq: 1, Timestamp: 10, Kind: protocol.EventMessage, Text: strings.Repeat("a", 35*1024)})
+	ev2, _ := json.Marshal(protocol.NormalizedEvent{Seq: 2, Timestamp: 11, Kind: protocol.EventMessage, Text: strings.Repeat("b", 35*1024)})
+	ev3, _ := json.Marshal(protocol.NormalizedEvent{Seq: 3, Timestamp: 12, Kind: protocol.EventMessage, Text: strings.Repeat("中", 30*1024)}) // 90 KiB
+	eventsContent := "{corrupt json\n" + string(ev1) + "\n" + string(ev2) + "\n" + string(ev3) + "\n"
+	eventsPath := filepath.Join(artDir, "events.ndjson")
+	if err := os.WriteFile(eventsPath, []byte(eventsContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	p1, err := eng.Logs(ctx, protocol.LogsRequest{DispatchID: disp.ID, Cursor: 0, Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p1.MalformedLines != 1 || len(p1.Events) != 1 || p1.Events[0].Seq != 1 || p1.NextCursor != 2 || !p1.HasMore || p1.PreviewTruncated {
+		t.Fatalf("page 1 unexpected: malformed=%d events=%d next=%d more=%v trunc=%v", p1.MalformedLines, len(p1.Events), p1.NextCursor, p1.HasMore, p1.PreviewTruncated)
+	}
+
+	p2, err := eng.Logs(ctx, protocol.LogsRequest{DispatchID: disp.ID, Cursor: p1.NextCursor, Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p2.MalformedLines != 0 || len(p2.Events) != 1 || p2.Events[0].Seq != 2 || p2.NextCursor != 3 || !p2.HasMore || p2.PreviewTruncated {
+		t.Fatalf("page 2 unexpected: malformed=%d events=%d next=%d more=%v trunc=%v", p2.MalformedLines, len(p2.Events), p2.NextCursor, p2.HasMore, p2.PreviewTruncated)
+	}
+
+	p3, err := eng.Logs(ctx, protocol.LogsRequest{DispatchID: disp.ID, Cursor: p2.NextCursor, Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p3.Events) != 1 || p3.Events[0].Seq != 3 || p3.NextCursor != 4 || p3.HasMore || !p3.PreviewTruncated || !p3.Events[0].Truncated {
+		t.Fatalf("page 3 unexpected: events=%d next=%d more=%v trunc=%v", len(p3.Events), p3.NextCursor, p3.HasMore, p3.PreviewTruncated)
+	}
+	if !utf8.ValidString(p3.Events[0].Text) || encodedJSONSize(p3.Events) > defaultLogsPageMaxBytes {
+		t.Fatalf("page 3 event invalid utf8 or exceeded budget: valid=%v size=%d", utf8.ValidString(p3.Events[0].Text), encodedJSONSize(p3.Events))
+	}
+	onDisk, err := os.ReadFile(eventsPath)
+	if err != nil || string(onDisk) != eventsContent {
+		t.Fatal("events.ndjson on disk was modified")
+	}
+
+	if _, err := eng.Logs(ctx, protocol.LogsRequest{DispatchID: disp.ID, Raw: true, Stderr: true}); !isErrorCode(err, "invalid_argument") {
+		t.Fatalf("expected invalid_argument for raw+stderr, got %v", err)
+	}
+	missingStderr, err := eng.Logs(ctx, protocol.LogsRequest{DispatchID: disp.ID, Stderr: true})
+	if err != nil || len(missingStderr.RawLines) != 0 || missingStderr.Note == "" {
+		t.Fatalf("expected missing stderr note, got %+v err=%v", missingStderr, err)
+	}
+	if err := os.WriteFile(filepath.Join(artDir, "raw.stderr.log"), []byte("err1\nerr2\nerr3\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s1, err := eng.Logs(ctx, protocol.LogsRequest{DispatchID: disp.ID, Stderr: true, Cursor: 0, Limit: 2})
+	if err != nil || !slices.Equal(s1.RawLines, []string{"err1", "err2"}) || s1.NextCursor != 2 || !s1.HasMore {
+		t.Fatalf("stderr page 1 unexpected: %+v err=%v", s1, err)
+	}
+	s2, err := eng.Logs(ctx, protocol.LogsRequest{DispatchID: disp.ID, Stderr: true, Cursor: s1.NextCursor, Limit: 2})
+	if err != nil || !slices.Equal(s2.RawLines, []string{"err3"}) || s2.NextCursor != 3 || s2.HasMore {
+		t.Fatalf("stderr page 2 unexpected: %+v err=%v", s2, err)
+	}
+}
+
+func TestBoundedRecentActionsQuestionAndCompactPS(t *testing.T) {
+	ctx := context.Background()
+	const script = `cat >/dev/null
+python3 - <<'PY'
+import json
+print(json.dumps({"type":"tool","id":"t0","phase":"started","text":"bash: " + "a"*55000}), flush=True)
+for i in range(1, 6):
+    print(json.dumps({"type":"tool","id":f"t{i}","phase":"started","text":f"cmd{i}:\n\t" + "中"*120}), flush=True)
+print(json.dumps({"type":"session","id":"sess-bounded"}), flush=True)
+PY
+while [ ! -f "$FORKEEP_HOME/finish" ]; do sleep 0.02; done
+python3 - <<'PY'
+import json
+q = "请确认配置项：" + "问"*400
+print(json.dumps({"type":"msg","text":"Short summary\nOUTCOME: needs_clarification\nQUESTION: " + q}), flush=True)
+PY`
+	eng, repo, brief := setupEngineTest(t, fakeDriver{id: "fake", script: script})
+	sp, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "fake", Cwd: repo, SpecFile: brief})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Stop(ctx, protocol.StopRequest{DispatchID: sp.DispatchID})
+	waitBound(t, eng, sp.TaskID)
+
+	ps, err := eng.PS(ctx, repo, true, false, protocol.DefaultPSLimit)
+	if err != nil || len(ps.Tasks) != 1 {
+		t.Fatalf("ps: %+v err=%v", ps, err)
+	}
+	wRunning, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{sp.DispatchID}, BudgetSec: 1})
+	if err != nil || len(wRunning.Dispatches) != 1 {
+		t.Fatalf("wait running: %+v err=%v", wRunning, err)
+	}
+	for label, actions := range map[string][]string{"ps": ps.Tasks[0].RecentActions, "wait": wRunning.Dispatches[0].RecentActions} {
+		if len(actions) == 0 || len(actions) > maxRecentActions {
+			t.Fatalf("%s recent_actions count = %d", label, len(actions))
+		}
+		serialized, _ := json.Marshal(actions)
+		if len(serialized) > maxRecentActionsTotalByte {
+			t.Fatalf("%s recent_actions serialized size %d > %d", label, len(serialized), maxRecentActionsTotalByte)
+		}
+		for _, a := range actions {
+			if len(a) > maxRecentActionBytes || !utf8.ValidString(a) || strings.ContainsAny(a, "\n\t") {
+				t.Fatalf("%s action violated cap/utf8/whitespace: len=%d valid=%v %q", label, len(a), utf8.ValidString(a), a)
+			}
+		}
+		if !strings.HasPrefix(actions[len(actions)-1], "cmd5:") {
+			t.Fatalf("%s expected latest action cmd5 last, got %v", label, actions)
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(eng.paths.DataDir, "finish"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wDone, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{sp.DispatchID}, BudgetSec: 10})
+	if err != nil || !wDone.AllSettled || len(wDone.Dispatches) != 1 {
+		t.Fatalf("wait settled: %+v err=%v", wDone, err)
+	}
+	rep := wDone.Dispatches[0].Report
+	if rep == nil || rep.Outcome != protocol.OutcomeNeedsClarification {
+		t.Fatalf("unexpected report: %+v", rep)
+	}
+	if len(rep.Question) > supervisor.MaxQuestionBytes || !utf8.ValidString(rep.Question) || !strings.Contains(rep.Question, "final_message_path") {
+		t.Fatalf("question not capped cleanly: len=%d valid=%v q=%q", len(rep.Question), utf8.ValidString(rep.Question), rep.Question)
+	}
+	if rep.FinalMessagePath == "" {
+		t.Fatal("expected final_message_path when question is truncated")
+	}
+	fullMsg, err := os.ReadFile(rep.FinalMessagePath)
+	if err != nil || !strings.Contains(string(fullMsg), strings.Repeat("问", 400)) {
+		t.Fatalf("expected full untruncated question in final_message.md, err=%v len=%d", err, len(fullMsg))
+	}
+
+	// Compact PS (verbose=false) must not decode report_json even if corrupted on disk.
+	db, err := sql.Open("sqlite", eng.paths.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, "UPDATE dispatches SET report_json = '{corrupt' WHERE id = ?", sp.DispatchID); err != nil {
+		t.Fatal(err)
+	}
+	psCompact, err := eng.PS(ctx, repo, false, false, protocol.DefaultPSLimit)
+	if err != nil || len(psCompact.Tasks) != 1 || psCompact.Tasks[0].LatestDispatch == nil || psCompact.Tasks[0].LatestDispatch.Report != nil {
+		t.Fatalf("compact PS should skip report_json decode: %+v err=%v", psCompact, err)
+	}
+	if _, err := eng.PS(ctx, repo, false, true, protocol.DefaultPSLimit); err == nil {
+		t.Fatal("verbose PS expected to decode corrupted report_json and fail")
+	}
+}
+
+func TestStopUnconfirmedReturnsRecoveryNextSteps(t *testing.T) {
+	lifeCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	eng, repo, _ := setupEngineTest(t)
+	if err := eng.ReconcileOnStartup(lifeCtx); err != nil {
+		t.Fatal(err)
+	}
+
+	task := protocol.Task{ID: "task_unconf", RepoRoot: repo, WorktreePath: repo, Status: protocol.TaskRunning, ActiveDispatchID: "disp_unconf", Mode: protocol.ModeReadonly}
+	// Already marked stopped with a live PID (our own test process, which !stopped branch never signals):
+	// Stop must return Confirmed=false and actionable recovery NextSteps.
+	disp := protocol.Dispatch{ID: "disp_unconf", TaskID: task.ID, SeqNo: 1, PID: os.Getpid(), ExecStatus: protocol.ExecStopped}
+	if err := eng.store.CreateTaskAndDispatch(lifeCtx, task, disp, false); err != nil {
+		t.Fatal(err)
+	}
+	res, err := eng.Stop(lifeCtx, protocol.StopRequest{DispatchID: disp.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Confirmed || len(res.NextSteps) != 2 || !strings.Contains(res.NextSteps[0], task.ID) ||
+		!strings.Contains(res.NextSteps[1], "forkeep stop "+disp.ID) || !strings.Contains(res.NextSteps[1], "verify process identity") {
+		t.Fatalf("expected unconfirmed stop with recovery next_steps, got %+v", res)
+	}
 }

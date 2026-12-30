@@ -1116,6 +1116,64 @@ func resolveCumulativeUsage(current, prev *protocol.TokenUsage) (delta, total *p
 	return &d, &tot
 }
 
+const (
+	maxRecentActions          = 5
+	maxRecentActionBytes      = 256
+	maxRecentActionsTotalByte = 1024
+)
+
+func appendRecentAction(existing []string, rawText string) []string {
+	action := supervisor.CollapseAndTruncateUTF8(rawText, maxRecentActionBytes)
+	if action == "" {
+		return existing
+	}
+	start := max(0, len(existing)-(maxRecentActions-1))
+	candidates := append(existing[start:len(existing):len(existing)], action)
+	total := 2 // "[]"
+	keepFrom := len(candidates)
+	for i := len(candidates) - 1; i >= 0; i-- {
+		entrySize := encodedJSONSize(candidates[i])
+		sep := 0
+		if keepFrom < len(candidates) {
+			sep = 1
+		}
+		if keepFrom < len(candidates) && total+sep+entrySize > maxRecentActionsTotalByte {
+			break
+		}
+		total += sep + entrySize
+		keepFrom = i
+	}
+	out := make([]string, len(candidates)-keepFrom)
+	copy(out, candidates[keepFrom:])
+	return out
+}
+
+func (e *Engine) dispatchWriterDone(dispatchID string) <-chan struct{} {
+	e.mu.Lock()
+	ap := e.active[dispatchID]
+	e.mu.Unlock()
+	if ap == nil {
+		return nil
+	}
+	select {
+	case <-ap.done:
+		return nil
+	default:
+		return ap.done
+	}
+}
+
+func unconfirmedStopNextSteps(dispatchID, taskID string) []string {
+	check := "Inspect task and process status with `forkeep ps --json` before reusing the workspace or closing the task."
+	if taskID != "" {
+		check = fmt.Sprintf("Inspect task %s with `forkeep ps --json` before reusing the workspace or closing it.", taskID)
+	}
+	return []string{
+		check,
+		fmt.Sprintf("Re-run `forkeep stop %s` to re-check exit status, and verify process identity for dispatch %s before taking manual action.", dispatchID, dispatchID),
+	}
+}
+
 func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp protocol.Dispatch, launchSpec driver.LaunchSpec,
 	wallTimeout, idleTimeout time.Duration, disableIdleTimeout bool, idleWarnAfter time.Duration) {
 	launchSpec.WorkDir = task.WorktreePath
@@ -1171,10 +1229,7 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 				}
 				if ev.Kind == protocol.EventToolCall && ev.ToolPhase != protocol.ToolPhaseCompleted && ev.Text != "" {
 					ap.mu.Lock()
-					ap.recentActions = append(ap.recentActions, ev.Text)
-					if len(ap.recentActions) > 5 {
-						ap.recentActions = ap.recentActions[len(ap.recentActions)-5:]
-					}
+					ap.recentActions = appendRecentAction(ap.recentActions, ev.Text)
 					ap.mu.Unlock()
 				}
 				e.publishLogEvent(disp.ID, ev)
@@ -1272,7 +1327,7 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 					summaryReplaced = true
 					switch {
 					case res.SkippedOversizedStdout:
-						summary = "(completed with oversized stdout event (>16 MiB) skipped; inspect raw stdout with `forkeep logs --raw`)"
+						summary = "(completed with an oversized stdout line or normalized event skipped; inspect raw.stdout.log in artifact_dir)"
 					case res.PartialMessage != "":
 						summary = "(completed without a confirmed final answer; only pre-tool/commentary text was observed — inspect final_message_path or `forkeep logs`)"
 					default:
@@ -1307,10 +1362,16 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 				OutputIncomplete:     res.OutputIncomplete,
 			}
 		}
+		var reportTruncated bool
 		if report != nil && len(report.Summary) > supervisor.MaxSummaryBytes {
 			report.Summary = supervisor.TruncateSummary(report.Summary)
+			reportTruncated = true
 		}
-		if report != nil && archiveMsg != "" && (len(archiveMsg) > supervisor.MaxSummaryBytes || summaryReplaced) {
+		if report != nil && len(report.Question) > supervisor.MaxQuestionBytes {
+			report.Question = supervisor.TruncateQuestion(report.Question)
+			reportTruncated = true
+		}
+		if report != nil && archiveMsg != "" && (reportTruncated || len(archiveMsg) > supervisor.MaxSummaryBytes || summaryReplaced) {
 			path := filepath.Join(disp.ArtifactDir, "final_message.md")
 			if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && info.Size() == int64(len(archiveMsg)) {
 				report.FinalMessagePath = path
@@ -1374,7 +1435,11 @@ func (e *Engine) stopLocked(ctx context.Context, dispatchID, reason string) (pro
 	if stopped {
 		e.notifyWaiters(d.ID)
 	}
-	return protocol.StopResponse{DispatchID: d.ID, TaskID: d.TaskID, ExecStatus: d.ExecStatus, Confirmed: confirmed}, nil
+	resp := protocol.StopResponse{DispatchID: d.ID, TaskID: d.TaskID, ExecStatus: d.ExecStatus, Confirmed: confirmed}
+	if !confirmed {
+		resp.NextSteps = unconfirmedStopNextSteps(d.ID, d.TaskID)
+	}
+	return resp, nil
 }
 
 func (e *Engine) CloseTask(ctx context.Context, req protocol.CloseRequest) (protocol.CloseResponse, error) {

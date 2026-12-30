@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -567,36 +566,24 @@ func truncateRunes(s string, maxRunes int) string {
 	return string(runes[:maxRunes])
 }
 
-func readPagedLines(path string, cursor int64, limit int) ([]string, int64, bool, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, cursor, false, err
-	}
-	defer f.Close()
-	r := bufio.NewReaderSize(f, 64*1024)
-	var out []string
-	for idx := int64(0); ; idx++ {
-		line, err := r.ReadString('\n')
-		if err != nil && !errors.Is(err, io.EOF) {
-			return nil, cursor, false, err
+// readLogLine drains one physical line, retaining at most limit bytes. A zero
+// limit skips a line without allocating. EOF can accompany a final partial line.
+func readLogLine(r *bufio.Reader, buf []byte, limit int) (line []byte, oversized bool, err error) {
+	line = buf[:0]
+	for {
+		chunk, err := r.ReadSlice('\n')
+		if err == nil {
+			chunk = chunk[:len(chunk)-1]
 		}
-		if errors.Is(err, io.EOF) && line == "" {
-			return out, cursor + int64(len(out)), false, nil
+		if n := limit - len(line); len(chunk) > n {
+			oversized = true
+			chunk = chunk[:n]
 		}
-		line = strings.TrimRight(line, "\r\n")
-		if idx < cursor {
-			if errors.Is(err, io.EOF) {
-				return out, cursor + int64(len(out)), false, nil
-			}
+		line = append(line, chunk...)
+		if err == bufio.ErrBufferFull {
 			continue
 		}
-		if len(out) == limit {
-			return out, cursor + int64(limit), true, nil
-		}
-		out = append(out, line)
-		if errors.Is(err, io.EOF) {
-			return out, cursor + int64(len(out)), false, nil
-		}
+		return line, oversized, err
 	}
 }
 

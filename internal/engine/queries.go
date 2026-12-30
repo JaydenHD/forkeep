@@ -1,20 +1,25 @@
 package engine
 
 import (
+	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/QuakeWang/forkeep/internal/catalog"
 	"github.com/QuakeWang/forkeep/internal/config"
 	"github.com/QuakeWang/forkeep/internal/protocol"
 	"github.com/QuakeWang/forkeep/internal/store"
+	"github.com/QuakeWang/forkeep/internal/supervisor"
 	"github.com/QuakeWang/forkeep/internal/version"
 	"github.com/QuakeWang/forkeep/internal/workspace"
 )
@@ -324,40 +329,215 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 	}, anySettled, nil
 }
 
+const (
+	defaultLogsPageMaxBytes     = 64 * 1024
+	maxStructuredEventLineBytes = supervisor.MaxNormalizedEventBytes
+	maxRawLogLineBytes          = 2 << 20
+	maxRawLogsPageBytes         = 2 << 20
+	rawLogPreviewNotice         = " ... [truncated; inspect full file in artifact_dir]"
+	logEventPreviewNotice       = "... [truncated to fit 64 KiB logs page; inspect raw.stdout.log or `forkeep logs --raw`]"
+)
+
+var replayLogsPageMaxBytes = 2 << 20
+
+func encodedJSONSize(v any) int {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return 0
+	}
+	return max(0, buf.Len()-1)
+}
+
+func truncateLogEventForBudget(ev protocol.NormalizedEvent, budget int) protocol.NormalizedEvent {
+	ev.Truncated = true
+	ev.Raw = nil
+	orig := ev.Text
+	if encodedJSONSize(ev) <= budget {
+		return ev
+	}
+	// Fix the suffix before searching so JSON escaping can only increase the size.
+	ev.Text = logEventPreviewNotice
+	if encodedJSONSize(ev) > budget {
+		ev.Text = ""
+		if encodedJSONSize(ev) > budget {
+			preview := protocol.NormalizedEvent{Seq: ev.Seq, Timestamp: ev.Timestamp, Kind: ev.Kind, Truncated: true}
+			if encodedJSONSize(preview) > budget {
+				// A corrupt archive can also contain an unbounded kind.
+				preview.Kind = ""
+			}
+			return preview
+		}
+	}
+	suffix := ev.Text
+	// A prefix longer than the entire budget cannot fit, even without escaping.
+	lo, hi := 0, min(len(orig), budget)
+	best := suffix
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		cut := mid
+		for cut > 0 && cut < len(orig) && !utf8.RuneStart(orig[cut]) {
+			cut--
+		}
+		ev.Text = orig[:cut] + suffix
+		if encodedJSONSize(ev) <= budget {
+			best = ev.Text
+			lo = mid + 1
+		} else {
+			hi = cut - 1
+		}
+	}
+	if suffix == "" {
+		best = strings.Clone(best)
+	}
+	ev.Text = best
+	return ev
+}
+
 func (e *Engine) Logs(ctx context.Context, req protocol.LogsRequest) (protocol.LogsResponse, error) {
+	resp, _, err := e.readLogs(ctx, req, defaultLogsPageMaxBytes, true)
+	return resp, err
+}
+
+// ReplayLogs batches full events for live follow, allowing one oversized event
+// per batch. The writer's done channel is sampled before reading disk so callers
+// can wait for writer closure before draining final events.
+func (e *Engine) ReplayLogs(ctx context.Context, req protocol.LogsRequest) (protocol.LogsResponse, <-chan struct{}, error) {
+	return e.readLogs(ctx, req, replayLogsPageMaxBytes, false)
+}
+
+func (e *Engine) readLogs(ctx context.Context, req protocol.LogsRequest, maxPageBytes int, truncateFirst bool) (protocol.LogsResponse, <-chan struct{}, error) {
+	if req.Raw && req.Stderr {
+		return protocol.LogsResponse{}, nil, &protocol.ErrorBody{
+			Code:    "invalid_argument",
+			Message: "--raw and --stderr cannot be combined.",
+		}
+	}
 	d, err := e.store.GetDispatch(ctx, req.DispatchID)
 	if errors.Is(err, store.ErrNotFound) {
-		return protocol.LogsResponse{}, notFoundErr("dispatch", req.DispatchID)
+		return protocol.LogsResponse{}, nil, notFoundErr("dispatch", req.DispatchID)
 	}
 	if err != nil {
-		return protocol.LogsResponse{}, err
+		return protocol.LogsResponse{}, nil, err
 	}
 	if req.Limit <= 0 || req.Limit > 200 {
 		req.Limit = 50
 	}
 	name := "events.ndjson"
-	if req.Raw {
+	switch {
+	case req.Raw:
 		name = "raw.stdout.log"
+	case req.Stderr:
+		name = "raw.stderr.log"
 	}
-	lines, next, more, err := readPagedLines(filepath.Join(d.ArtifactDir, name), max(0, req.Cursor), req.Limit)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return protocol.LogsResponse{}, &protocol.ErrorBody{Code: "read_failed", Message: err.Error()}
-	}
-	resp := protocol.LogsResponse{DispatchID: d.ID, ExecStatus: d.ExecStatus, NextCursor: next, HasMore: more}
-	if errors.Is(err, os.ErrNotExist) && d.ExecStatus.IsTerminal() {
-		resp.Note = "Log file is not present on disk (may have been reclaimed by `forkeep gc --artifacts` or never written)."
-	}
-	if req.Raw {
-		resp.RawLines = lines
-	} else {
-		for _, line := range lines {
-			var ev protocol.NormalizedEvent
-			if json.Unmarshal([]byte(line), &ev) == nil {
-				resp.Events = append(resp.Events, ev)
-			}
+	cursor := max(0, req.Cursor)
+	// Sample writer state strictly before reading disk so writerDone == nil
+	// guarantees events.ndjson was already flushed and closed before this read.
+	writerDone := e.dispatchWriterDone(d.ID)
+	allowIncompleteTail := d.ExecStatus.IsTerminal() && writerDone == nil
+	resp := protocol.LogsResponse{DispatchID: d.ID, ExecStatus: d.ExecStatus, NextCursor: cursor}
+	f, err := os.Open(filepath.Join(d.ArtifactDir, name))
+	if errors.Is(err, os.ErrNotExist) {
+		if d.ExecStatus.IsTerminal() {
+			resp.Note = "Log file is not present on disk (may have been reclaimed by `forkeep gc --artifacts` or never written)."
 		}
+		return resp, writerDone, nil
 	}
-	return resp, nil
+	if err == nil {
+		defer f.Close()
+		err = readLogPage(f, req, allowIncompleteTail, maxPageBytes, truncateFirst, &resp)
+	}
+	if err != nil {
+		return protocol.LogsResponse{}, nil, &protocol.ErrorBody{Code: "read_failed", Message: err.Error()}
+	}
+	return resp, writerDone, nil
+}
+
+func readLogPage(src io.Reader, req protocol.LogsRequest, allowIncompleteTail bool, maxPageBytes int, truncateFirst bool, resp *protocol.LogsResponse) error {
+	r := bufio.NewReaderSize(src, 64*1024)
+	raw := req.Raw || req.Stderr
+	lineLimit := maxStructuredEventLineBytes
+	used := 2 // JSON array brackets
+	if raw {
+		lineLimit = maxRawLogLineBytes
+		used = 0
+	}
+	cursor := resp.NextCursor
+	var line []byte
+	var eof bool
+	for idx := int64(0); !eof; idx++ {
+		limit := lineLimit
+		if idx < cursor || idx-cursor == int64(req.Limit) {
+			limit = 0 // Skip history or check whether another complete line exists.
+		}
+		var oversized bool
+		var err error
+		line, oversized, err = readLogLine(r, line, limit)
+		eof = err == io.EOF
+		if eof {
+			if len(line) == 0 && !oversized {
+				return nil
+			}
+			if !allowIncompleteTail {
+				resp.IncompleteTail = idx >= cursor
+				return nil
+			}
+		} else if err != nil {
+			return err
+		}
+		if idx < cursor {
+			continue
+		}
+		if limit == 0 {
+			resp.HasMore = true
+			return nil
+		}
+		if !oversized {
+			line = bytes.TrimRight(line, "\r")
+		}
+		if raw {
+			text := strings.ToValidUTF8(string(line), "\uFFFD")
+			truncatedLine := oversized || len(text) > maxRawLogLineBytes
+			if truncatedLine {
+				prefixBytes := maxRawLogLineBytes - len(rawLogPreviewNotice)
+				text = supervisor.TruncateUTF8(text, prefixBytes, "") + rawLogPreviewNotice
+			}
+			if len(resp.RawLines) > 0 && used+len(text) > maxRawLogsPageBytes {
+				resp.HasMore = true
+				return nil
+			}
+			if truncatedLine {
+				resp.PreviewTruncated = true
+			}
+			resp.RawLines = append(resp.RawLines, text)
+			used += len(text)
+			resp.NextCursor++
+			continue
+		}
+		var ev protocol.NormalizedEvent
+		if oversized || json.Unmarshal(line, &ev) != nil {
+			resp.MalformedLines++
+			resp.NextCursor++
+			continue
+		}
+		size := encodedJSONSize(ev)
+		if len(resp.Events) > 0 {
+			used++ // comma
+			if used+size > maxPageBytes {
+				resp.HasMore = true
+				return nil
+			}
+		} else if truncateFirst && used+size > maxPageBytes {
+			ev = truncateLogEventForBudget(ev, maxPageBytes-used)
+			size = encodedJSONSize(ev)
+			resp.PreviewTruncated = true
+		}
+		used += size
+		resp.Events = append(resp.Events, ev)
+		resp.NextCursor++
+	}
+	return nil
 }
 
 func (e *Engine) Diff(ctx context.Context, req protocol.DiffRequest) (protocol.DiffResponse, error) {
@@ -397,7 +577,7 @@ func (e *Engine) PS(ctx context.Context, cwd string, openOnly, verbose bool, lim
 		}
 		repoRoot = root
 	}
-	tasks, total, err := e.store.ListTasksWithLatestDispatch(ctx, repoRoot, openOnly, limit)
+	tasks, total, err := e.store.ListTasksWithLatestDispatch(ctx, repoRoot, openOnly, verbose, limit)
 	if err != nil {
 		return protocol.PSResponse{}, err
 	}
@@ -412,9 +592,6 @@ func (e *Engine) PS(ctx context.Context, cwd string, openOnly, verbose bool, lim
 						tasks[i].RecentActions = snap.recentActions
 					}
 				}
-			}
-			if !verbose {
-				d.Report = nil
 			}
 		}
 		sessID := t.ProviderSessionID

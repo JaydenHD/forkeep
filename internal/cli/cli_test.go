@@ -311,6 +311,27 @@ func TestVersionDiagnostics(t *testing.T) {
 	}
 }
 
+func TestDaemonStatusCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	paths := startFakeDaemon(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cancel()
+	}))
+	var out bytes.Buffer
+	c := command{
+		FlagSet: flag.NewFlagSet("daemon", flag.ContinueOnError),
+		args:    []string{"status"},
+		client:  daemon.NewClient(paths),
+		asJSON:  true,
+		encoder: json.NewEncoder(&out),
+	}
+	var env protocol.Envelope
+	if code := c.daemon(ctx, paths); code == 0 || json.Unmarshal(out.Bytes(), &env) != nil ||
+		env.OK || env.Error == nil || env.Error.Code != "canceled" || strings.Contains(out.String(), "unreachable") {
+		t.Fatalf("status: exit=%d stdout=%s", code, &out)
+	}
+}
+
 func TestDaemonStatusStopped(t *testing.T) {
 	paths := cliTestPaths(t)
 	var out, stderr bytes.Buffer
@@ -998,13 +1019,24 @@ func TestStopExitCode(t *testing.T) {
 				fmt.Fprint(w, `{"ok":true,"result":{"status":"ok"}}`)
 				return
 			}
-			fmt.Fprintf(w, `{"ok":true,"result":{"dispatch_id":"disp_1","exec_status":"stopped","confirmed":%t}}`, confirmed)
+			fmt.Fprintf(w, `{"ok":true,"result":{"dispatch_id":"disp_1","task_id":"task_1","exec_status":"stopped","confirmed":%t}}`, confirmed)
 		}))
 
 		var out, stderr bytes.Buffer
-		line := fmt.Sprintf("Stopped disp_1 (exec=stopped confirmed=%t)\n", confirmed)
-		if code := Run([]string{"stop", "disp_1"}, &out, &stderr); code != want || out.String() != line {
-			t.Errorf("text: exit=%d stdout=%s stderr=%s", code, &out, &stderr)
+		code := Run([]string{"stop", "disp_1"}, &out, &stderr)
+		if code != want {
+			t.Errorf("text confirmed=%t: exit=%d want=%d stdout=%s stderr=%s", confirmed, code, want, &out, &stderr)
+		}
+		if confirmed {
+			if out.String() != "Stopped disp_1 (exec=stopped confirmed=true)\n" {
+				t.Errorf("confirmed=true text = %q", out.String())
+			}
+		} else {
+			if strings.HasPrefix(out.String(), "Stopped ") ||
+				!strings.HasPrefix(out.String(), "Stop requested; process exit unconfirmed for disp_1 (exec=stopped confirmed=false)\n") ||
+				!strings.Contains(out.String(), "Next:") {
+				t.Errorf("confirmed=false text unexpected: %q", out.String())
+			}
 		}
 		out.Reset()
 		var env protocol.Envelope
@@ -1012,6 +1044,10 @@ func TestStopExitCode(t *testing.T) {
 		if code := Run([]string{"stop", "disp_1", "--json"}, &out, &stderr); code != want || json.Unmarshal(out.Bytes(), &env) != nil ||
 			!env.OK || json.Unmarshal(env.Result, &resp) != nil || resp.Confirmed != confirmed || stderr.Len() != 0 {
 			t.Errorf("json: exit=%d stdout=%s stderr=%s", code, &out, &stderr)
+		}
+		if !confirmed && (len(resp.NextSteps) != 2 || !strings.Contains(resp.NextSteps[1], "forkeep stop disp_1") ||
+			!strings.Contains(resp.NextSteps[1], "verify process identity")) {
+			t.Errorf("expected next_steps in unconfirmed stop JSON response: %+v", resp)
 		}
 	}
 }
@@ -1082,4 +1118,106 @@ func TestSendIfDispatchValidationCapabilityAndOutput(t *testing.T) {
 	if gotReq.IfDispatchID != "disp_1" || !gotReq.Interrupt || !strings.Contains(out, "Resumed task=task_1 name=coder dispatch=disp_2 agent=codex interrupted=disp_1") {
 		t.Fatalf("upgraded send: req=%+v out=%q", gotReq, out)
 	}
+}
+
+func TestLogsStderrCLI(t *testing.T) {
+	paths := cliTestPaths(t)
+	st, err := store.Open(paths.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	artDir := filepath.Join(paths.DispatchesDir, "disp_stderr_cli")
+	if err := os.MkdirAll(artDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	task := protocol.Task{ID: "task_stderr_cli", Status: protocol.TaskDormant}
+	d := protocol.Dispatch{ID: "disp_stderr_cli", TaskID: task.ID, ArtifactDir: artDir, ExecStatus: protocol.ExecCompleted}
+	if err := st.CreateTaskAndDispatch(context.Background(), task, d, false); err != nil {
+		t.Fatal(err)
+	}
+	startCLITestDaemon(t, paths)
+
+	expectCLIError(t, "invalid_argument", "--raw and --stderr", "logs", d.ID, "--raw", "--stderr")
+	expectCLIError(t, "invalid_argument", "--stderr", "logs", d.ID, "-f", "--stderr")
+
+	// Missing raw.stderr.log emits note.
+	var out, stderr bytes.Buffer
+	if code := Run([]string{"logs", d.ID, "--stderr"}, &out, &stderr); code != 0 || out.Len() != 0 || !strings.HasPrefix(stderr.String(), "note: Log file is not present") {
+		t.Fatalf("missing stderr: exit=%d stdout=%s stderr=%s", code, &out, &stderr)
+	}
+
+	// Happy path paging raw.stderr.log in text and JSON modes.
+	if err := os.WriteFile(filepath.Join(artDir, "raw.stderr.log"), []byte("line-one\nline-two\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := runCLI(t, "logs", d.ID, "--stderr", "--limit", "1"); got != "line-one\n" {
+		t.Fatalf("stderr text page 1 = %q", got)
+	}
+	var env protocol.Envelope
+	var resp protocol.LogsResponse
+	if raw := runCLI(t, "logs", d.ID, "--stderr", "--cursor", "1", "--json"); json.Unmarshal([]byte(raw), &env) != nil ||
+		!env.OK || json.Unmarshal(env.Result, &resp) != nil ||
+		len(resp.RawLines) != 1 || resp.RawLines[0] != "line-two" || resp.NextCursor != 2 || resp.HasMore {
+		t.Fatalf("stderr JSON page 2: raw=%s resp=%+v", raw, resp)
+	}
+
+	// Outdated daemon missing logs_stderr capability returns actionable daemon_outdated error.
+	startFakeDaemon(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"ok":true,"result":{"status":"ok","capabilities":["service_tier","effective_timeouts"]}}`)
+	}))
+	expectCLIError(t, "daemon_outdated", "--stderr", "logs", d.ID, "--stderr")
+}
+
+func TestDaemonStatusUnreachableVsStopped(t *testing.T) {
+	origTimeout := daemonStatusProbeTimeout
+	daemonStatusProbeTimeout = 150 * time.Millisecond
+	defer func() { daemonStatusProbeTimeout = origTimeout }()
+
+	t.Run("permission_denied", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root can connect to mode 000 unix sockets")
+		}
+		pathsPerm := cliTestPaths(t)
+		lnPerm, err := net.Listen("unix", pathsPerm.SocketPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lnPerm.Close()
+		if err := os.Chmod(pathsPerm.SocketPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(pathsPerm.SocketPath, 0o600) })
+		var out, stderr bytes.Buffer
+		if code := Run([]string{"daemon", "status"}, &out, &stderr); code == 0 || strings.Contains(out.String(), "stopped") || !strings.Contains(stderr.String(), "unreachable") {
+			t.Fatalf("perm text: exit=%d stdout=%q stderr=%q", code, out.String(), stderr.String())
+		}
+		out.Reset()
+		stderr.Reset()
+		var env protocol.Envelope
+		if code := Run([]string{"daemon", "status", "--json"}, &out, &stderr); code == 0 || json.Unmarshal(out.Bytes(), &env) != nil ||
+			env.OK || env.Error == nil || env.Error.Code != "sandbox_access_denied" || env.Error.Data["status"] != "unreachable" {
+			t.Fatalf("perm json: exit=%d stdout=%s stderr=%s", code, &out, &stderr)
+		}
+		if _, hasRunning := env.Error.Data["running"]; hasRunning {
+			t.Fatalf("unreachable status should not assert running=false: %+v", env.Error.Data)
+		}
+	})
+
+	t.Run("timeout", func(t *testing.T) {
+		stallDone := make(chan struct{})
+		startFakeDaemon(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-stallDone
+		}))
+		t.Cleanup(func() { close(stallDone) })
+		expectCLIError(t, "daemon_unreachable", fmt.Sprintf(`"reason": %q`, daemon.ProbeTimeout), "daemon", "status")
+	})
+
+	t.Run("unhealthy", func(t *testing.T) {
+		startFakeDaemon(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, "not-json")
+		}))
+		expectCLIError(t, "daemon_unreachable", fmt.Sprintf(`"reason": %q`, daemon.ProbeUnhealthy), "daemon", "status")
+	})
 }
