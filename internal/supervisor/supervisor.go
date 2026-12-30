@@ -592,13 +592,23 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 
 	go func() {
 		defer wg.Done()
+		var (
+			lineStarted  bool
+			lineStartGen uint64
+		)
 		streamLines(&activityReader{r: stderrR, recordActivity: recordActivity}, 1024*1024, func(chunk []byte) {
+			gen := stderrTail.Append(chunk)
+			if !lineStarted {
+				lineStartGen = gen
+				lineStarted = true
+			}
 			if _, err := rawStderrFile.Write(chunk); err != nil {
 				warnArtifactWrite("raw.stderr.log", err)
 			}
-			_, _ = stderrTail.Write(chunk)
 		}, func(line []byte, _ bool) {
-			stderrTail.ObserveLine(line)
+			gen := lineStartGen
+			lineStarted = false
+			stderrTail.ObserveLine(line, gen)
 			n := int(stderrLineCount.Add(1))
 			if p.OnStderrLine != nil {
 				p.OnStderrLine(n)
@@ -923,21 +933,22 @@ type byteTailBuffer struct {
 	buf          []byte
 	truncated    bool
 	safetyPolicy bool
+	recoveryGen  uint64
 }
 
-func (b *byteTailBuffer) Write(p []byte) (int, error) {
+func (b *byteTailBuffer) Append(p []byte) uint64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	n := len(p)
 	if n == 0 || b.max <= 0 {
-		return n, nil
+		return b.recoveryGen
 	}
 	if n >= b.max {
 		if n > b.max || len(b.buf) > 0 {
 			b.truncated = true
 		}
 		b.buf = append(b.buf[:0], p[n-b.max:]...)
-		return n, nil
+		return b.recoveryGen
 	}
 	if overflow := len(b.buf) + n - b.max; overflow > 0 {
 		b.truncated = true
@@ -945,15 +956,23 @@ func (b *byteTailBuffer) Write(p []byte) (int, error) {
 		b.buf = b.buf[:len(b.buf)-overflow]
 	}
 	b.buf = append(b.buf, p...)
-	return n, nil
+	return b.recoveryGen
 }
 
-func (b *byteTailBuffer) ObserveLine(line []byte) {
+// ObserveLine records safety-policy evidence for a line whose first chunk
+// entered the buffer at startGen. If a recovery boundary crossed while the line
+// was being read or scanned, the stale classification is discarded instead of
+// restoring safetyPolicy.
+func (b *byteTailBuffer) ObserveLine(line []byte, startGen uint64) {
 	if !protocol.IsSafetyPolicyRejection(string(line)) {
 		return
 	}
 	b.mu.Lock()
-	b.safetyPolicy = true
+	if b.recoveryGen == startGen {
+		b.safetyPolicy = true
+	} else {
+		b.stripPolicyLinesLocked()
+	}
 	b.mu.Unlock()
 }
 
@@ -962,7 +981,12 @@ func (b *byteTailBuffer) ObserveLine(line []byte) {
 func (b *byteTailBuffer) ClearPolicyEvidence() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.recoveryGen++
 	b.safetyPolicy = false
+	b.stripPolicyLinesLocked()
+}
+
+func (b *byteTailBuffer) stripPolicyLinesLocked() {
 	if len(b.buf) == 0 || !protocol.IsSafetyPolicyRejection(string(b.buf)) {
 		return
 	}

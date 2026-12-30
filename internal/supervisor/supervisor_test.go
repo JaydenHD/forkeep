@@ -1148,4 +1148,98 @@ exit 1`, recoveredGate, crashGate, tc.postCrashCmd)
 			}
 		})
 	}
+
+	// Deterministic unit barrier: ObserveLine finishing after ClearPolicyEvidence must discard
+	// stale classification (including lines split across chunks), while post-recovery policy lines still classify.
+	t.Run("late_classification_across_recovery_boundary", func(t *testing.T) {
+		b := byteTailBuffer{max: maxStderrTailBytes}
+		line := []byte("Request violates our usage policy " + strings.Repeat("x", 10*1024) + "\n")
+		gen := b.Append(line)
+		b.ClearPolicyEvidence()
+		b.ObserveLine(line, gen)
+		if tail, _, policy := b.Snapshot(); policy || protocol.IsSafetyPolicyRejection(tail) {
+			t.Fatalf("late ObserveLine restored stale policy evidence: policy=%v tail=%q", policy, tail)
+		}
+
+		// Mid-line split: first chunk pre-recovery, trailing policy phrase arrives post-recovery.
+		genMid := b.Append([]byte("prefix "))
+		b.ClearPolicyEvidence()
+		tailChunk := []byte("Request violates our usage policy\n")
+		b.Append(tailChunk)
+		b.ObserveLine(append([]byte("prefix "), tailChunk...), genMid)
+		if tail, _, policy := b.Snapshot(); policy || protocol.IsSafetyPolicyRejection(tail) {
+			t.Fatalf("mid-line split across recovery restored policy evidence: policy=%v tail=%q", policy, tail)
+		}
+
+		// Fresh post-recovery policy line must still be recorded.
+		fresh := []byte("Request violates our usage policy\n")
+		genFresh := b.Append(fresh)
+		b.ObserveLine(fresh, genFresh)
+		if _, _, policy := b.Snapshot(); !policy {
+			t.Fatalf("expected post-recovery policy line to record safetyPolicy=true")
+		}
+	})
+
+	// End-to-end reproducer: wait for a ~900 KiB policy line to hit raw.stderr.log (before ObserveLine finishes),
+	// emit a recovery message, then emit 12 short diagnostic lines and exit 1.
+	t.Run("large_policy_line_race_on_raw_stderr_boundary", func(t *testing.T) {
+		artDir := t.TempDir()
+		syncDir := t.TempDir()
+		recoveredGate := filepath.Join(syncDir, "recovered")
+		crashGate := filepath.Join(syncDir, "crash")
+		const bigBytes = 900 * 1024
+		script := fmt.Sprintf(`python3 -c 'import sys; sys.stderr.write("Request violates our usage policy " + "x"*%d + "\n"); sys.stderr.flush()'
+while [ ! -f %q ]; do sleep 0.005; done
+echo MSG
+while [ ! -f %q ]; do sleep 0.005; done
+i=1; while [ $i -le 12 ]; do echo "diag line $i" >&2; i=$((i+1)); done
+exit 1`, bigBytes, recoveredGate, crashGate)
+
+		rawStderrPath := filepath.Join(artDir, "raw.stderr.log")
+		stopWatch := make(chan struct{})
+		watchDone := make(chan struct{})
+		go func() {
+			defer close(watchDone)
+			for {
+				if info, err := os.Stat(rawStderrPath); err == nil && info.Size() >= bigBytes {
+					_ = os.WriteFile(recoveredGate, nil, 0o600)
+					return
+				}
+				select {
+				case <-stopWatch:
+					return
+				case <-time.After(2 * time.Millisecond):
+				}
+			}
+		}()
+
+		res := Run(context.Background(), RunParams{
+			TaskID:      "task_large_policy_race",
+			DispatchID:  "disp_large_policy_race",
+			ArtifactDir: artDir,
+			WorkDir:     t.TempDir(),
+			Driver:      stubDriver{script: script},
+			WallTimeout: 10 * time.Second,
+			IdleTimeout: 10 * time.Second,
+			OnEvent: func(ev protocol.NormalizedEvent) {
+				if ev.Kind == protocol.EventMessage {
+					_ = os.WriteFile(crashGate, nil, 0o600)
+				}
+			},
+		})
+		close(stopWatch)
+		<-watchDone
+
+		kind, retry := protocol.ClassifyFailure(res.ExecStatus, "codex", res.ErrorMessage)
+		if res.ExecStatus != protocol.ExecCrashed || kind != protocol.FailureProcessCrashed || retry == nil || !*retry {
+			t.Fatalf("expected process_crashed (retryable=true) after 900 KiB policy line + recovery, got status=%s kind=%s retry=%v err=%q",
+				res.ExecStatus, kind, retry, res.ErrorMessage)
+		}
+		if strings.Contains(res.ErrorMessage, "violates our usage policy") {
+			t.Fatalf("stale policy phrase leaked into post-recovery error: %q", res.ErrorMessage)
+		}
+		if !strings.Contains(res.ErrorMessage, "diag line 12") {
+			t.Fatalf("expected post-recovery diagnostic tail preserved, got %q", res.ErrorMessage)
+		}
+	})
 }
