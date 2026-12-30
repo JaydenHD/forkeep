@@ -404,31 +404,27 @@ func removeStaleSocket(sockPath string) error {
 	if fi1.Mode()&os.ModeSocket == 0 {
 		return fmt.Errorf("refusing to overwrite non-socket path %s (mode %s)", sockPath, fi1.Mode())
 	}
-	if err := probeStaleSocketRefused(sockPath); err != nil {
-		return err
+	verifySame := func() (bool, error) {
+		fi, err := os.Lstat(sockPath)
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if fi.Mode()&os.ModeSocket == 0 || !os.SameFile(fi1, fi) {
+			return false, fmt.Errorf("socket path %s changed concurrently during stale-socket check; refusing to remove", sockPath)
+		}
+		return true, nil
 	}
-	fi2, err := os.Lstat(sockPath)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if fi2.Mode()&os.ModeSocket == 0 || !os.SameFile(fi1, fi2) {
-		return fmt.Errorf("socket path %s changed concurrently during stale-socket check; refusing to remove", sockPath)
-	}
-	if err := probeStaleSocketRefused(sockPath); err != nil {
-		return err
-	}
-	fi3, err := os.Lstat(sockPath)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if fi3.Mode()&os.ModeSocket == 0 || !os.SameFile(fi1, fi3) {
-		return fmt.Errorf("socket path %s changed concurrently before removal; refusing to remove", sockPath)
+	for range 2 {
+		if err := probeStaleSocketRefused(sockPath); err != nil {
+			return err
+		}
+		exists, err := verifySame()
+		if err != nil || !exists {
+			return err
+		}
 	}
 	if err := os.Remove(sockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -798,29 +794,23 @@ func (c *Client) startDaemon(ctx context.Context) (protocol.HealthCheckResponse,
 
 	var lastErr error
 	probeCap := min(healthProbeTimeout, 500*time.Millisecond)
-	for {
+	for ctx.Err() == nil {
 		if h, err := c.healthProbe(ctx, probeCap); err == nil {
 			return h, nil
 		} else {
 			lastErr = err
 		}
-		if ctx.Err() != nil {
-			if lastErr != nil {
-				return protocol.HealthCheckResponse{}, fmt.Errorf("daemon failed to become healthy within deadline (%v; see %s)", lastErr, c.paths.DaemonLog)
-			}
-			return protocol.HealthCheckResponse{}, fmt.Errorf("daemon failed to become healthy within deadline (see %s)", c.paths.DaemonLog)
-		}
 		timer := time.NewTimer(flockRetryInterval)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			if lastErr != nil {
-				return protocol.HealthCheckResponse{}, fmt.Errorf("daemon failed to become healthy within deadline (%v; see %s)", lastErr, c.paths.DaemonLog)
-			}
-			return protocol.HealthCheckResponse{}, fmt.Errorf("daemon failed to become healthy within deadline (see %s)", c.paths.DaemonLog)
 		case <-timer.C:
 		}
 	}
+	if lastErr != nil {
+		return protocol.HealthCheckResponse{}, fmt.Errorf("daemon failed to become healthy within deadline (%v; see %s)", lastErr, c.paths.DaemonLog)
+	}
+	return protocol.HealthCheckResponse{}, fmt.Errorf("daemon failed to become healthy within deadline (see %s)", c.paths.DaemonLog)
 }
 
 func (c *Client) Call(ctx context.Context, path string, req any, out any) error {

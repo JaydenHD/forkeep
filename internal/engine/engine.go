@@ -1127,39 +1127,24 @@ func appendRecentAction(existing []string, rawText string) []string {
 	if action == "" {
 		return existing
 	}
-	combined := make([]string, 0, min(len(existing)+1, maxRecentActions))
-	if len(existing) >= maxRecentActions {
-		combined = append(combined, existing[len(existing)-(maxRecentActions-1):]...)
-	} else {
-		combined = append(combined, existing...)
-	}
-	combined = append(combined, action)
-	return boundRecentActions(combined)
-}
-
-func boundRecentActions(actions []string) []string {
-	if len(actions) == 0 {
-		return nil
-	}
-	if len(actions) > maxRecentActions {
-		actions = actions[len(actions)-maxRecentActions:]
-	}
+	start := max(0, len(existing)-(maxRecentActions-1))
+	candidates := append(existing[start:len(existing):len(existing)], action)
 	total := 2 // "[]"
-	keepFrom := len(actions)
-	for i := len(actions) - 1; i >= 0; i-- {
-		entrySize := encodedJSONSize(actions[i])
+	keepFrom := len(candidates)
+	for i := len(candidates) - 1; i >= 0; i-- {
+		entrySize := encodedJSONSize(candidates[i])
 		sep := 0
-		if keepFrom < len(actions) {
+		if keepFrom < len(candidates) {
 			sep = 1
 		}
-		if keepFrom < len(actions) && total+sep+entrySize > maxRecentActionsTotalByte {
+		if keepFrom < len(candidates) && total+sep+entrySize > maxRecentActionsTotalByte {
 			break
 		}
 		total += sep + entrySize
 		keepFrom = i
 	}
-	out := make([]string, len(actions)-keepFrom)
-	copy(out, actions[keepFrom:])
+	out := make([]string, len(candidates)-keepFrom)
+	copy(out, candidates[keepFrom:])
 	return out
 }
 

@@ -1116,18 +1116,8 @@ func TestLogsStderrCLI(t *testing.T) {
 	}
 	startCLITestDaemon(t, paths)
 
-	// Mutual exclusion validation.
-	for _, bad := range [][]string{
-		{"logs", d.ID, "--raw", "--stderr"},
-		{"logs", d.ID, "-f", "--stderr"},
-		{"logs", d.ID, "--raw", "--stderr", "--json"},
-		{"logs", d.ID, "-f", "--stderr", "--json"},
-	} {
-		var out, stderr bytes.Buffer
-		if code := Run(bad, &out, &stderr); code == 0 {
-			t.Fatalf("expected error for %v, got exit 0 stdout=%s", bad, &out)
-		}
-	}
+	expectCLIError(t, "invalid_argument", "--raw and --stderr", "logs", d.ID, "--raw", "--stderr")
+	expectCLIError(t, "invalid_argument", "--stderr", "logs", d.ID, "-f", "--stderr")
 
 	// Missing raw.stderr.log emits note.
 	var out, stderr bytes.Buffer
@@ -1139,38 +1129,22 @@ func TestLogsStderrCLI(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(artDir, "raw.stderr.log"), []byte("line-one\nline-two\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	out.Reset()
-	stderr.Reset()
-	if code := Run([]string{"logs", d.ID, "--stderr", "--limit", "1"}, &out, &stderr); code != 0 || stderr.Len() != 0 || out.String() != "line-one\n" {
-		t.Fatalf("stderr text page 1: exit=%d stdout=%q stderr=%q", code, out.String(), stderr.String())
+	if got := runCLI(t, "logs", d.ID, "--stderr", "--limit", "1"); got != "line-one\n" {
+		t.Fatalf("stderr text page 1 = %q", got)
 	}
-	out.Reset()
 	var env protocol.Envelope
 	var resp protocol.LogsResponse
-	if code := Run([]string{"logs", d.ID, "--stderr", "--cursor", "1", "--json"}, &out, &stderr); code != 0 || stderr.Len() != 0 ||
-		json.Unmarshal(out.Bytes(), &env) != nil || !env.OK || json.Unmarshal(env.Result, &resp) != nil ||
+	if raw := runCLI(t, "logs", d.ID, "--stderr", "--cursor", "1", "--json"); json.Unmarshal([]byte(raw), &env) != nil ||
+		!env.OK || json.Unmarshal(env.Result, &resp) != nil ||
 		len(resp.RawLines) != 1 || resp.RawLines[0] != "line-two" || resp.NextCursor != 2 || resp.HasMore {
-		t.Fatalf("stderr JSON page 2: exit=%d stdout=%s stderr=%s resp=%+v", code, &out, &stderr, resp)
+		t.Fatalf("stderr JSON page 2: raw=%s resp=%+v", raw, resp)
 	}
 
 	// Outdated daemon missing logs_stderr capability returns actionable daemon_outdated error.
-	legacyPaths := cliTestPaths(t)
-	lnLegacy, err := net.Listen("unix", legacyPaths.SocketPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	srvLegacy := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	startFakeDaemon(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"ok":true,"result":{"status":"ok","capabilities":["service_tier","effective_timeouts"]}}`)
-	})}
-	go srvLegacy.Serve(lnLegacy)
-	defer srvLegacy.Close()
-	out.Reset()
-	stderr.Reset()
-	env = protocol.Envelope{}
-	if code := Run([]string{"logs", d.ID, "--stderr", "--json"}, &out, &stderr); code == 0 || json.Unmarshal(out.Bytes(), &env) != nil ||
-		env.OK || env.Error == nil || env.Error.Code != "daemon_outdated" || !strings.Contains(env.Error.Message, "--stderr") {
-		t.Fatalf("legacy daemon --stderr: exit=%d stdout=%s stderr=%s", code, &out, &stderr)
-	}
+	}))
+	expectCLIError(t, "daemon_outdated", "--stderr", "logs", d.ID, "--stderr")
 }
 
 func TestDaemonStatusUnreachableVsStopped(t *testing.T) {
@@ -1178,7 +1152,6 @@ func TestDaemonStatusUnreachableVsStopped(t *testing.T) {
 	daemonStatusProbeTimeout = 150 * time.Millisecond
 	defer func() { daemonStatusProbeTimeout = origTimeout }()
 
-	// 1. Permission-denied socket must report unreachable (not stopped).
 	t.Run("permission_denied", func(t *testing.T) {
 		if os.Geteuid() == 0 {
 			t.Skip("root can connect to mode 000 unix sockets")
@@ -1209,48 +1182,20 @@ func TestDaemonStatusUnreachableVsStopped(t *testing.T) {
 		}
 	})
 
-	// 2. Timed-out (stalled) daemon must report unreachable (not stopped).
 	t.Run("timeout", func(t *testing.T) {
-		pathsTimeout := cliTestPaths(t)
-		lnTimeout, err := net.Listen("unix", pathsTimeout.SocketPath)
-		if err != nil {
-			t.Fatal(err)
-		}
 		stallDone := make(chan struct{})
-		srvTimeout := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		startFakeDaemon(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			<-stallDone
-		})}
-		go srvTimeout.Serve(lnTimeout)
-		defer func() {
-			close(stallDone)
-			_ = srvTimeout.Close()
-		}()
-		var out, stderr bytes.Buffer
-		var env protocol.Envelope
-		if code := Run([]string{"daemon", "status", "--json"}, &out, &stderr); code == 0 || json.Unmarshal(out.Bytes(), &env) != nil ||
-			env.OK || env.Error == nil || env.Error.Code != "daemon_unreachable" || env.Error.Data["reason"] != string(daemon.ProbeTimeout) {
-			t.Fatalf("timeout json: exit=%d stdout=%s stderr=%s", code, &out, &stderr)
-		}
+		}))
+		t.Cleanup(func() { close(stallDone) })
+		expectCLIError(t, "daemon_unreachable", fmt.Sprintf(`"reason": %q`, daemon.ProbeTimeout), "daemon", "status")
 	})
 
-	// 3. Corrupt/protocol-error daemon must report unreachable (not stopped).
 	t.Run("unhealthy", func(t *testing.T) {
-		pathsBad := cliTestPaths(t)
-		lnBad, err := net.Listen("unix", pathsBad.SocketPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		srvBad := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		startFakeDaemon(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprint(w, "not-json")
-		})}
-		go srvBad.Serve(lnBad)
-		defer srvBad.Close()
-		var out, stderr bytes.Buffer
-		var env protocol.Envelope
-		if code := Run([]string{"daemon", "status", "--json"}, &out, &stderr); code == 0 || json.Unmarshal(out.Bytes(), &env) != nil ||
-			env.OK || env.Error == nil || env.Error.Code != "daemon_unreachable" || env.Error.Data["reason"] != string(daemon.ProbeUnhealthy) {
-			t.Fatalf("unhealthy json: exit=%d stdout=%s stderr=%s", code, &out, &stderr)
-		}
+		}))
+		expectCLIError(t, "daemon_unreachable", fmt.Sprintf(`"reason": %q`, daemon.ProbeUnhealthy), "daemon", "status")
 	})
 }

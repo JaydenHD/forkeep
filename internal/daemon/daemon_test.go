@@ -629,19 +629,24 @@ func TestRemoveStaleSocketConservativeCleanup(t *testing.T) {
 	dir, _ := testPaths(t, "sm-stale-*")
 	origDial := dialUnixSocket
 	defer func() { dialUnixSocket = origDial }()
+	makeStaleSocket := func(name string) string {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		ln, err := net.Listen("unix", p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ul, ok := ln.(*net.UnixListener); ok {
+			ul.SetUnlinkOnClose(false)
+		}
+		_ = ln.Close()
+		return p
+	}
 
-	// 1a. Permission-denied probe (injected, works even under privileged/root execution) must NOT remove socket.
-	permInjSock := filepath.Join(dir, "perm-injected.sock")
-	lnPermInj, err := net.Listen("unix", permInjSock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ul, ok := lnPermInj.(*net.UnixListener); ok {
-		ul.SetUnlinkOnClose(false)
-	}
-	_ = lnPermInj.Close()
+	// 1a. Injected permission-denied probe (works even under root) must NOT remove socket.
+	permInjSock := makeStaleSocket("perm-injected.sock")
 	dialUnixSocket = func(string, time.Duration) (net.Conn, error) { return nil, syscall.EACCES }
-	err = removeStaleSocket(permInjSock)
+	err := removeStaleSocket(permInjSock)
 	dialUnixSocket = origDial
 	if err == nil || !strings.Contains(err.Error(), string(ProbeAccessDenied)) {
 		t.Fatalf("expected access_denied refusal, got %v", err)
@@ -655,15 +660,7 @@ func TestRemoveStaleSocketConservativeCleanup(t *testing.T) {
 		if os.Geteuid() == 0 {
 			t.Skip("root can connect to mode 000 unix sockets")
 		}
-		permSock := filepath.Join(dir, "perm.sock")
-		lnPerm, err := net.Listen("unix", permSock)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if ul, ok := lnPerm.(*net.UnixListener); ok {
-			ul.SetUnlinkOnClose(false)
-		}
-		_ = lnPerm.Close()
+		permSock := makeStaleSocket("perm.sock")
 		if err := os.Chmod(permSock, 0o000); err != nil {
 			t.Fatal(err)
 		}
@@ -677,15 +674,7 @@ func TestRemoveStaleSocketConservativeCleanup(t *testing.T) {
 	})
 
 	// 2. Timeout during probe must NOT delete socket.
-	timeoutSock := filepath.Join(dir, "timeout.sock")
-	lnTimeout, err := net.Listen("unix", timeoutSock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ul, ok := lnTimeout.(*net.UnixListener); ok {
-		ul.SetUnlinkOnClose(false)
-	}
-	_ = lnTimeout.Close()
+	timeoutSock := makeStaleSocket("timeout.sock")
 	dialUnixSocket = func(string, time.Duration) (net.Conn, error) { return nil, fakeTimeoutErr{} }
 	err = removeStaleSocket(timeoutSock)
 	dialUnixSocket = origDial
@@ -697,15 +686,7 @@ func TestRemoveStaleSocketConservativeCleanup(t *testing.T) {
 	}
 
 	// 3. Socket replaced between probes must NOT delete replacement.
-	swapSock := filepath.Join(dir, "swap.sock")
-	lnSwap, err := net.Listen("unix", swapSock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ul, ok := lnSwap.(*net.UnixListener); ok {
-		ul.SetUnlinkOnClose(false)
-	}
-	_ = lnSwap.Close()
+	swapSock := makeStaleSocket("swap.sock")
 	probeCalls := 0
 	dialUnixSocket = func(p string, _ time.Duration) (net.Conn, error) {
 		probeCalls++
@@ -725,15 +706,7 @@ func TestRemoveStaleSocketConservativeCleanup(t *testing.T) {
 	}
 
 	// 4. Stale socket removed concurrently between Lstat and Dial returns nil cleanly.
-	vanishSock := filepath.Join(dir, "vanish.sock")
-	lnVanish, err := net.Listen("unix", vanishSock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ul, ok := lnVanish.(*net.UnixListener); ok {
-		ul.SetUnlinkOnClose(false)
-	}
-	_ = lnVanish.Close()
+	vanishSock := makeStaleSocket("vanish.sock")
 	dialUnixSocket = func(p string, _ time.Duration) (net.Conn, error) {
 		_ = os.Remove(p)
 		return nil, syscall.ENOENT
@@ -745,15 +718,7 @@ func TestRemoveStaleSocketConservativeCleanup(t *testing.T) {
 	}
 
 	// 5. Genuine stale socket (ECONNREFUSED twice on same inode) IS removed.
-	staleSock := filepath.Join(dir, "stale.sock")
-	lnStale, err := net.Listen("unix", staleSock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ul, ok := lnStale.(*net.UnixListener); ok {
-		ul.SetUnlinkOnClose(false)
-	}
-	_ = lnStale.Close()
+	staleSock := makeStaleSocket("stale.sock")
 	if err := removeStaleSocket(staleSock); err != nil {
 		t.Fatalf("expected genuine stale socket removal, got %v", err)
 	}
@@ -854,25 +819,28 @@ func TestStartDaemonPostFlockRefusesUnhealthyAndExpiredCtx(t *testing.T) {
 		daemonStartTimeout = origStart
 		healthProbeTimeout = origProbe
 	}()
+	startStub := func(prefix string, h http.HandlerFunc) config.Paths {
+		t.Helper()
+		_, paths := testPaths(t, prefix)
+		if err := config.EnsureDirs(paths); err != nil {
+			t.Fatal(err)
+		}
+		ln, err := net.Listen("unix", paths.SocketPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := &http.Server{Handler: h}
+		go srv.Serve(ln)
+		t.Cleanup(func() { _ = srv.Close() })
+		return paths
+	}
 
 	// 1. Corrupt/unhealthy daemon responding after flock acquisition must fail fast without spawning.
-	_, pathsBad := testPaths(t, "sm-postflock-bad-*")
-	if err := config.EnsureDirs(pathsBad); err != nil {
-		t.Fatal(err)
-	}
-	lnBad, err := net.Listen("unix", pathsBad.SocketPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	srvBad := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	pathsBad := startStub("sm-postflock-bad-*", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, "corrupt-not-json")
-	})}
-	go srvBad.Serve(lnBad)
-	defer srvBad.Close()
-
-	clientBad := NewClient(pathsBad)
+	})
 	var eb *protocol.ErrorBody
-	if _, err := clientBad.startDaemon(context.Background()); !errors.As(err, &eb) || eb.Code != "daemon_unavailable" {
+	if _, err := NewClient(pathsBad).startDaemon(context.Background()); !errors.As(err, &eb) || eb.Code != "daemon_unavailable" {
 		t.Fatalf("expected daemon_unavailable on post-flock unhealthy probe, got %v", err)
 	}
 	if _, err := os.Stat(pathsBad.DaemonLog); !errors.Is(err, os.ErrNotExist) {
@@ -880,27 +848,13 @@ func TestStartDaemonPostFlockRefusesUnhealthyAndExpiredCtx(t *testing.T) {
 	}
 
 	// 2. Stalled daemon timing out during post-flock probe must fail fast without spawning.
-	_, pathsSlow := testPaths(t, "sm-postflock-slow-*")
-	if err := config.EnsureDirs(pathsSlow); err != nil {
-		t.Fatal(err)
-	}
-	lnSlow, err := net.Listen("unix", pathsSlow.SocketPath)
-	if err != nil {
-		t.Fatal(err)
-	}
 	stallDone := make(chan struct{})
-	srvSlow := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	pathsSlow := startStub("sm-postflock-slow-*", func(w http.ResponseWriter, r *http.Request) {
 		<-stallDone
-	})}
-	go srvSlow.Serve(lnSlow)
-	defer func() {
-		close(stallDone)
-		_ = srvSlow.Close()
-	}()
-
-	clientSlow := NewClient(pathsSlow)
+	})
+	t.Cleanup(func() { close(stallDone) })
 	eb = nil
-	if _, err := clientSlow.startDaemon(context.Background()); !errors.As(err, &eb) || eb.Code != "daemon_unavailable" || !strings.Contains(eb.Message, "timed out") {
+	if _, err := NewClient(pathsSlow).startDaemon(context.Background()); !errors.As(err, &eb) || eb.Code != "daemon_unavailable" || !strings.Contains(eb.Message, "timed out") {
 		t.Fatalf("expected daemon_unavailable timeout on post-flock stalled probe, got %v", err)
 	}
 	if _, err := os.Stat(pathsSlow.DaemonLog); !errors.Is(err, os.ErrNotExist) {
@@ -911,8 +865,7 @@ func TestStartDaemonPostFlockRefusesUnhealthyAndExpiredCtx(t *testing.T) {
 	_, pathsExp := testPaths(t, "sm-postflock-exp-*")
 	expiredCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()
-	clientExp := NewClient(pathsExp)
-	if _, err := clientExp.startDaemon(expiredCtx); err == nil {
+	if _, err := NewClient(pathsExp).startDaemon(expiredCtx); err == nil {
 		t.Fatal("expected expired ctx startDaemon to fail")
 	}
 	if _, err := os.Stat(pathsExp.DaemonLog); !errors.Is(err, os.ErrNotExist) {
