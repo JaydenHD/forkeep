@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"os/signal"
 	"slices"
 	"strconv"
 	"strings"
@@ -95,7 +96,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	case "guide":
 		return c.guide()
 	case "daemon":
-		return c.daemon(paths)
+		return c.daemon(context.Background(), paths)
 	case "install-skill":
 		return c.installSkill()
 	case "doctor":
@@ -276,7 +277,7 @@ func unconfirmedStopNextSteps(dispatchID, taskID string) []string {
 	}
 	return []string{
 		check,
-		fmt.Sprintf("Retry `forkeep stop %s` or terminate the lingering process group manually if it remains active.", dispatchID),
+		fmt.Sprintf("Re-run `forkeep stop %s` to re-check exit status, and verify process identity for dispatch %s before taking manual action.", dispatchID, dispatchID),
 	}
 }
 
@@ -1044,8 +1045,8 @@ func (c *command) guide() int {
 	return c.output(map[string]string{"topic": topic, "guide": txt}, "%s", txt)
 }
 
-func (c *command) daemon(paths config.Paths) int {
-	args, ctx := c.args, context.Background()
+func (c *command) daemon(ctx context.Context, paths config.Paths) int {
+	args := c.args
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
 		io.WriteString(c.stdout, "Usage: forkeep daemon <serve|status|stop|restart> [--force] [--json]\n")
 		return 0
@@ -1069,10 +1070,15 @@ func (c *command) daemon(paths config.Paths) int {
 		}
 		return 0
 	case "status":
+		ctx, stop := signal.NotifyContext(ctx, os.Interrupt)
+		defer stop()
 		probeCtx, cancel := context.WithTimeout(ctx, daemonStatusProbeTimeout)
 		h, err := c.client.Health(probeCtx)
 		cancel()
 		if err != nil {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return c.fail(&protocol.ErrorBody{Code: "canceled", Message: "Daemon status check canceled."})
+			}
 			cliVersion := version.Current()
 			kind := daemon.ClassifyProbeError(err)
 			if kind == daemon.ProbeNotRunning {

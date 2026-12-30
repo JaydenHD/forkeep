@@ -214,64 +214,9 @@ func Serve(ctx context.Context, paths config.Paths) error {
 			writeErr(w, &protocol.ErrorBody{Code: "invalid_argument", Message: "missing dispatch query param"})
 			return
 		}
-		follow := r.URL.Query().Get("follow") == "1"
 		sub, unsub := eng.SubscribeLogs(id)
 		defer unsub()
-
-		// Subscribe before replay. Resume from disk on gaps or a full subscriber buffer.
-		req := protocol.LogsRequest{DispatchID: id, Limit: 200}
-		enc := json.NewEncoder(w)
-		enc.SetEscapeHTML(false)
-		flusher := http.NewResponseController(w)
-		tick := time.NewTicker(time.Second)
-		defer tick.Stop()
-		for {
-			page, writerDone, err := eng.ReplayLogs(r.Context(), req)
-			if err != nil {
-				if req.Cursor == 0 {
-					writeErr(w, err)
-				}
-				return
-			}
-			w.Header().Set("Content-Type", "application/x-ndjson")
-			for _, ev := range page.Events {
-				if enc.Encode(ev) != nil {
-					return
-				}
-			}
-			if flusher.Flush() != nil {
-				return
-			}
-			req.Cursor = page.NextCursor
-			if page.HasMore {
-				continue
-			}
-			if !follow || (page.ExecStatus.IsTerminal() && writerDone == nil && !page.IncompleteTail) {
-				return
-			}
-		live:
-			for {
-				select {
-				case <-r.Context().Done():
-					return
-				case <-writerDone:
-					break live
-				case <-tick.C:
-					break live
-				case ev := <-sub:
-					if ev.Seq <= req.Cursor {
-						continue
-					}
-					if ev.Seq != req.Cursor+1 {
-						break live
-					}
-					if enc.Encode(ev) != nil || flusher.Flush() != nil {
-						return
-					}
-					req.Cursor = ev.Seq
-				}
-			}
-		}
+		streamLogs(w, r, id, sub, eng.ReplayLogs)
 	}))
 
 	srv := &http.Server{
@@ -444,6 +389,73 @@ func probeStaleSocketRefused(sockPath string) error {
 		return nil
 	}
 	return fmt.Errorf("refusing to remove socket %s (%s): %w", sockPath, ClassifyProbeError(err), err)
+}
+
+func streamLogs(w http.ResponseWriter, r *http.Request, id string, sub <-chan protocol.NormalizedEvent,
+	replay func(context.Context, protocol.LogsRequest) (protocol.LogsResponse, <-chan struct{}, error)) {
+	follow := r.URL.Query().Get("follow") == "1"
+	// Subscribe before replay. Resume from disk on gaps or a full subscriber buffer.
+	req := protocol.LogsRequest{DispatchID: id, Limit: 200}
+	var lastSeq int64
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	flusher := http.NewResponseController(w)
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for first := true; ; first = false {
+		page, writerDone, err := replay(r.Context(), req)
+		if err != nil {
+			if first {
+				writeErr(w, err)
+			}
+			return
+		}
+		if first {
+			w.Header().Set("Content-Type", "application/x-ndjson")
+		}
+		for _, ev := range page.Events {
+			if ev.Seq <= lastSeq {
+				continue
+			}
+			if enc.Encode(ev) != nil {
+				return
+			}
+			lastSeq = ev.Seq
+		}
+		if flusher.Flush() != nil {
+			return
+		}
+		// Only replay can advance the physical cursor. A live event may have failed to persist.
+		req.Cursor = page.NextCursor
+		if page.HasMore {
+			continue
+		}
+		if !follow || (page.ExecStatus.IsTerminal() && writerDone == nil && !page.IncompleteTail) {
+			return
+		}
+	live:
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-writerDone:
+				break live
+			case <-tick.C:
+				break live
+			case ev := <-sub:
+				if ev.Seq <= lastSeq {
+					continue
+				}
+				if ev.Seq != lastSeq+1 {
+					break live
+				}
+				if enc.Encode(ev) != nil || flusher.Flush() != nil {
+					return
+				}
+				lastSeq = ev.Seq
+			}
+		}
+	}
 }
 
 func handlePS(eng *engine.Engine) http.HandlerFunc {
@@ -638,6 +650,9 @@ func NewClient(paths config.Paths) *Client {
 func (c *Client) Health(ctx context.Context) (protocol.HealthCheckResponse, error) {
 	var out protocol.HealthCheckResponse
 	err := c.do(ctx, http.MethodGet, "/v1/health", nil, &out, false)
+	if err == nil && out.Status != "ok" {
+		return out, fmt.Errorf("unexpected daemon health status %q", out.Status)
+	}
 	return out, err
 }
 
@@ -719,12 +734,21 @@ func (c *Client) ensureStartedHealth(ctx context.Context) (protocol.HealthCheckR
 	if err == nil {
 		return h, nil
 	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return h, ctx.Err()
+	}
 	if body := c.probeErrorToBody(err); body != nil {
 		return h, body
 	}
 	h, err = c.startDaemon(startCtx)
+	if err == nil {
+		return h, nil
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return h, ctx.Err()
+	}
 	var body *protocol.ErrorBody
-	if err == nil || errors.As(err, &body) {
+	if errors.As(err, &body) {
 		return h, err
 	}
 	return h, &protocol.ErrorBody{
@@ -735,6 +759,9 @@ func (c *Client) ensureStartedHealth(ctx context.Context) (protocol.HealthCheckR
 }
 
 func (c *Client) startDaemon(ctx context.Context) (protocol.HealthCheckResponse, error) {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return protocol.HealthCheckResponse{}, ctx.Err()
+	}
 	if err := config.EnsureDirs(c.paths); err != nil {
 		return protocol.HealthCheckResponse{}, err
 	}
@@ -744,14 +771,22 @@ func (c *Client) startDaemon(ctx context.Context) (protocol.HealthCheckResponse,
 	}
 	defer lockFile.Close()
 	if err := acquireFlock(ctx, lockFile); err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return protocol.HealthCheckResponse{}, ctx.Err()
+		}
 		return protocol.HealthCheckResponse{}, fmt.Errorf("flock daemon lock: %w", err)
 	}
 	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
 
 	// Double-check after acquiring lock in case another CLI started it concurrently.
-	if h, err := c.healthProbe(ctx, healthProbeTimeout); err == nil {
+	h, err := c.healthProbe(ctx, healthProbeTimeout)
+	if err == nil {
 		return h, nil
-	} else if body := c.probeErrorToBody(err); body != nil {
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return protocol.HealthCheckResponse{}, ctx.Err()
+	}
+	if body := c.probeErrorToBody(err); body != nil {
 		return protocol.HealthCheckResponse{}, body
 	}
 	if err := ctx.Err(); err != nil {
@@ -777,10 +812,6 @@ func (c *Client) startDaemon(ctx context.Context) (protocol.HealthCheckResponse,
 		return protocol.HealthCheckResponse{}, err
 	}
 	defer logFile.Close()
-	if err := ctx.Err(); err != nil {
-		return protocol.HealthCheckResponse{}, err
-	}
-
 	cmd := exec.Command(exe, "daemon", "serve")
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
@@ -789,25 +820,40 @@ func (c *Client) startDaemon(ctx context.Context) (protocol.HealthCheckResponse,
 		"FORKEEP_HOME="+c.paths.DataDir,
 		"FORKEEP_SOCK="+c.paths.SocketPath,
 	)
+	if err := ctx.Err(); err != nil {
+		return protocol.HealthCheckResponse{}, err
+	}
 	if err := cmd.Start(); err != nil {
 		return protocol.HealthCheckResponse{}, fmt.Errorf("start daemon: %w", err)
 	}
 	_ = cmd.Process.Release()
+	return c.waitForHealth(ctx)
+}
 
+func (c *Client) waitForHealth(ctx context.Context) (protocol.HealthCheckResponse, error) {
 	var lastErr error
 	probeCap := min(healthProbeTimeout, 500*time.Millisecond)
 	for ctx.Err() == nil {
-		if h, err := c.healthProbe(ctx, probeCap); err == nil {
+		h, err := c.healthProbe(ctx, probeCap)
+		if err == nil {
 			return h, nil
-		} else {
-			lastErr = err
 		}
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return protocol.HealthCheckResponse{}, ctx.Err()
+		}
+		if ClassifyProbeError(err) == ProbeAccessDenied {
+			return protocol.HealthCheckResponse{}, c.probeErrorToBody(err)
+		}
+		lastErr = err
 		timer := time.NewTimer(flockRetryInterval)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 		case <-timer.C:
 		}
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return protocol.HealthCheckResponse{}, ctx.Err()
 	}
 	if lastErr != nil {
 		return protocol.HealthCheckResponse{}, fmt.Errorf("daemon failed to become healthy within deadline (%v; see %s)", lastErr, c.paths.DaemonLog)

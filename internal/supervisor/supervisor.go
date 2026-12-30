@@ -28,10 +28,13 @@ import (
 )
 
 const (
-	MaxSummaryBytes      = 4096
-	MaxQuestionBytes     = 1024
-	maxStderrTailBytes   = 8 * 1024
-	DefaultTeardownGrace = 30 * time.Second
+	MaxStdoutLineBytes = 16 << 20
+	// Normalized JSON includes event metadata and may expand escaped text.
+	MaxNormalizedEventBytes = 20 << 20
+	MaxSummaryBytes         = 4096
+	MaxQuestionBytes        = 1024
+	maxStderrTailBytes      = 8 * 1024
+	DefaultTeardownGrace    = 30 * time.Second
 )
 
 type RunParams struct {
@@ -361,13 +364,66 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 		return kind == protocol.FailureSafetyPolicy || kind == protocol.FailurePermissionDenied
 	}
 	cumulativeUsage := p.Driver.Capabilities().CumulativeUsage
+	skipOversizedStdout := func() {
+		skippedOversizedStdout = true
+		finalAnswerMsg, untaggedMsg, partialMsg = "", "", ""
+	}
+	boundErrorDiag := func(msg string) string {
+		if len(msg) <= MaxSummaryBytes {
+			return msg
+		}
+		truncated := TruncateSummary(msg)
+		if providerFailureKind(msg) == protocol.FailureSafetyPolicy && !protocol.IsSafetyPolicyRejection(truncated) {
+			return TruncateSummary(protocol.SafetyPolicyRejectedPrefix + " " + truncated)
+		}
+		return truncated
+	}
+	recordError := func(ev protocol.NormalizedEvent, bound bool) {
+		terminalErr = true
+		if ev.TerminalError {
+			hardTerminalErr = true
+		} else if hardTerminalErr {
+			// A later transient error cannot replace a failed turn's cause.
+			return
+		}
+		if text := strings.TrimSpace(ev.Text); text != "" {
+			if bound {
+				text = boundErrorDiag(text)
+			}
+			if ev.ErrorFallback {
+				if fallbackErr == "" {
+					fallbackErr = text
+				}
+			} else if ev.TerminalError && isGenericTurnFailureMessage(text) && isClassified(lastErr) {
+				// A generic failed turn can wrap an earlier classified provider error.
+				return
+			} else {
+				lastErr = text
+			}
+		}
+	}
 	recordEvent := func(ev protocol.NormalizedEvent) {
-		seq++
-		ev.Seq = seq
+		isChild := ev.MessageScope == protocol.MessageScopeChild
+		ev.Seq = seq + 1
 		if ev.Timestamp == 0 {
 			ev.Timestamp = time.Now().Unix()
 		}
-		isChild := ev.MessageScope == protocol.MessageScopeChild
+		// raw.stdout.log already preserves every raw stdout line.
+		if ev.Text != "" || len(ev.Raw) > 64*1024 {
+			ev.Raw = nil
+		}
+		evBuf.Reset()
+		encodeErr := evEnc.Encode(ev)
+		// Exclude the encoder's newline. Skipped events must not advance the sequence,
+		// persist to disk, or publish live, but root-level failure semantics still apply.
+		if encodeErr == nil && evBuf.Len()-1 > MaxNormalizedEventBytes {
+			skipOversizedStdout()
+			if ev.Kind == protocol.EventError && !isChild {
+				recordError(ev, true)
+			}
+			return
+		}
+		seq = ev.Seq
 		if ev.ProviderSessionID != "" && boundSession == "" && !isChild {
 			boundSession = ev.ProviderSessionID
 			if p.OnSessionBound != nil {
@@ -446,37 +502,14 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 			if isChild {
 				break
 			}
-			terminalErr = true
-			if ev.TerminalError {
-				hardTerminalErr = true
-			} else if hardTerminalErr {
-				// A later transient error cannot replace a failed turn's cause.
-				break
-			}
-			if strings.TrimSpace(ev.Text) != "" {
-				if ev.ErrorFallback {
-					if fallbackErr == "" {
-						fallbackErr = ev.Text
-					}
-				} else if ev.TerminalError && isGenericTurnFailureMessage(ev.Text) && isClassified(lastErr) {
-					// A generic failed turn can wrap an earlier classified provider error.
-					break
-				} else {
-					lastErr = ev.Text
-				}
-			}
+			recordError(ev, false)
 		}
 		if ev.TurnCompleted && !isChild && !terminalErr {
 			turnCompleted.Store(true)
 			turnDoneOnce.Do(func() { close(turnDoneCh) })
 		}
-		// raw.stdout.log already preserves every raw stdout line; avoid duplicating large payloads in events.ndjson.
-		if ev.Text != "" || len(ev.Raw) > 64*1024 {
-			ev.Raw = nil
-		}
-		evBuf.Reset()
-		if err := evEnc.Encode(ev); err != nil {
-			warnArtifactWrite("events.ndjson", err)
+		if encodeErr != nil {
+			warnArtifactWrite("events.ndjson", encodeErr)
 		} else if _, err := eventsFile.Write(evBuf.Bytes()); err != nil {
 			warnArtifactWrite("events.ndjson", err)
 		}
@@ -571,14 +604,13 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 
 	go func() {
 		defer wg.Done()
-		streamLines(&activityReader{r: stdoutR, recordActivity: recordActivity}, 16*1024*1024, func(chunk []byte) {
+		streamLines(&activityReader{r: stdoutR, recordActivity: recordActivity}, MaxStdoutLineBytes, func(chunk []byte) {
 			if _, err := rawStdoutFile.Write(chunk); err != nil {
 				warnArtifactWrite("raw.stdout.log", err)
 			}
 		}, func(line []byte, oversized bool) {
 			if oversized {
-				skippedOversizedStdout = true
-				finalAnswerMsg, untaggedMsg, partialMsg = "", "", ""
+				skipOversizedStdout()
 				return
 			}
 			if len(line) == 0 {
@@ -592,23 +624,14 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 
 	go func() {
 		defer wg.Done()
-		var (
-			lineStarted  bool
-			lineStartGen uint64
-		)
+		var line stderrLine
 		streamLines(&activityReader{r: stderrR, recordActivity: recordActivity}, 1024*1024, func(chunk []byte) {
-			gen := stderrTail.Append(chunk)
-			if !lineStarted {
-				lineStartGen = gen
-				lineStarted = true
-			}
+			line.appendChunk(&stderrTail, chunk)
 			if _, err := rawStderrFile.Write(chunk); err != nil {
 				warnArtifactWrite("raw.stderr.log", err)
 			}
-		}, func(line []byte, _ bool) {
-			gen := lineStartGen
-			lineStarted = false
-			stderrTail.ObserveLine(line, gen)
+		}, func(_ []byte, oversized bool) {
+			line.finish(&stderrTail, oversized)
 			n := int(stderrLineCount.Add(1))
 			if p.OnStderrLine != nil {
 				p.OnStderrLine(n)
@@ -774,8 +797,7 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 			head := prefix + stderrErrorHead
 			result.ErrorMessage = head + truncateStderrTailAt(stderrJoined, stderrTruncated, max(256, MaxSummaryBytes-len(head)))
 		} else {
-			msg := prefix + result.ErrorMessage
-			result.ErrorMessage = truncateAtLimit(msg, summaryTruncationNotice, MaxSummaryBytes-len(summaryTruncationNotice))
+			result.ErrorMessage = TruncateSummary(prefix + result.ErrorMessage)
 		}
 	}
 	return result
@@ -924,7 +946,7 @@ func IsProcessAlive(pid int) bool {
 const (
 	summaryTruncationNotice  = "\n... [truncated at 4 KiB; see final_message_path or `forkeep logs` for full output]"
 	questionTruncationNotice = "... [truncated at 1 KiB; see final_message_path for full question]"
-	stderrTruncationNotice   = "[truncated at 4 KiB; showing stderr tail — see raw.stderr.log in artifact_dir or `forkeep logs --stderr` for full stderr]\n"
+	stderrTruncationNotice   = "[truncated at 4 KiB; showing stderr tail — use `forkeep logs --stderr` or inspect raw.stderr.log in artifact_dir for full stderr]\n"
 )
 
 type byteTailBuffer struct {
@@ -959,19 +981,60 @@ func (b *byteTailBuffer) Append(p []byte) uint64 {
 	return b.recoveryGen
 }
 
-// ObserveLine records safety-policy evidence for a line whose first chunk
-// entered the buffer at startGen. If a recovery boundary crossed while the line
-// was being read or scanned, the stale classification is discarded instead of
-// restoring safetyPolicy.
-func (b *byteTailBuffer) ObserveLine(line []byte, startGen uint64) {
-	if !protocol.IsSafetyPolicyRejection(string(line)) {
+// stderrLine belongs to the stderr reader. Keep enough overlap to recognize
+// policy phrases split across reads, even beyond the buffered line prefix.
+type stderrLine struct {
+	started  bool
+	shifted  bool
+	startGen uint64
+	matched  bool
+	overlap  string
+}
+
+func (l *stderrLine) appendChunk(b *byteTailBuffer, chunk []byte) {
+	gen := b.Append(chunk)
+	if l.matched {
 		return
 	}
-	b.mu.Lock()
-	if b.recoveryGen == startGen {
-		b.safetyPolicy = true
+	text := string(chunk)
+	if !l.started {
+		l.started = true
+		l.startGen = gen
 	} else {
+		text = l.overlap + text
+	}
+	scan := " " + text
+	if !l.shifted {
+		text = strings.TrimLeftFunc(text, unicode.IsSpace)
+		scan = text
+	}
+	if protocol.IsSafetyPolicyRejection(scan) {
+		l.matched = true
+		b.observePolicy(l.startGen, true)
+		return
+	}
+	const overlapBytes = 128
+	if len(text) > overlapBytes {
+		text = strings.Clone(text[len(text)-overlapBytes:])
+		l.shifted = true
+	}
+	l.overlap = text
+}
+
+func (l *stderrLine) finish(b *byteTailBuffer, oversized bool) {
+	if l.matched || oversized {
+		b.observePolicy(l.startGen, l.matched)
+	}
+	*l = stderrLine{}
+}
+
+func (b *byteTailBuffer) observePolicy(startGen uint64, isPolicy bool) {
+	b.mu.Lock()
+	if b.recoveryGen != startGen {
+		// An oversized line may contain a policy phrase only beyond its buffered prefix.
 		b.stripPolicyLinesLocked()
+	} else if isPolicy {
+		b.safetyPolicy = true
 	}
 	b.mu.Unlock()
 }
@@ -987,9 +1050,6 @@ func (b *byteTailBuffer) ClearPolicyEvidence() {
 }
 
 func (b *byteTailBuffer) stripPolicyLinesLocked() {
-	if len(b.buf) == 0 || !protocol.IsSafetyPolicyRejection(string(b.buf)) {
-		return
-	}
 	kept := b.buf[:0]
 	for rem := b.buf; len(rem) > 0; {
 		var seg []byte
@@ -998,7 +1058,7 @@ func (b *byteTailBuffer) stripPolicyLinesLocked() {
 		} else {
 			seg, rem = rem, nil
 		}
-		if !protocol.IsSafetyPolicyRejection(string(seg)) {
+		if !protocol.IsSafetyPolicyRejection(strings.TrimSpace(string(seg))) {
 			kept = append(kept, seg...)
 		}
 	}
@@ -1039,7 +1099,7 @@ func formatTimeoutWithError(prefix, lastErr, fallbackErr, stderrJoined string, s
 }
 
 func TruncateSummary(s string) string {
-	return truncateAtLimit(s, summaryTruncationNotice, MaxSummaryBytes)
+	return TruncateUTF8(strings.TrimSpace(s), MaxSummaryBytes, summaryTruncationNotice)
 }
 
 func TruncateQuestion(s string) string {
@@ -1158,18 +1218,6 @@ func truncateStderrTailAt(s string, preTruncated bool, limit int) string {
 		tail = tail[start:]
 	}
 	return stderrTruncationNotice + tail
-}
-
-func truncateAtLimit(s, notice string, limit int) string {
-	s = strings.TrimSpace(s)
-	if len(s) <= limit {
-		return s
-	}
-	cut := limit
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut] + notice
 }
 
 func normalizeEditedPath(workRoot, raw string) string {

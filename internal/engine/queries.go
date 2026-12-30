@@ -1,16 +1,19 @@
 package engine
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/QuakeWang/forkeep/internal/catalog"
 	"github.com/QuakeWang/forkeep/internal/config"
@@ -327,9 +330,15 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 }
 
 const (
-	defaultLogsPageMaxBytes = 64 * 1024
-	logEventPreviewNotice   = "... [truncated to fit 64 KiB logs page; inspect raw.stdout.log or `forkeep logs --raw`]"
+	defaultLogsPageMaxBytes     = 64 * 1024
+	maxStructuredEventLineBytes = supervisor.MaxNormalizedEventBytes
+	maxRawLogLineBytes          = 2 << 20
+	maxRawLogsPageBytes         = 2 << 20
+	rawLogPreviewNotice         = " ... [truncated; inspect full file in artifact_dir]"
+	logEventPreviewNotice       = "... [truncated to fit 64 KiB logs page; inspect raw.stdout.log or `forkeep logs --raw`]"
 )
+
+var replayLogsPageMaxBytes = 2 << 20
 
 func encodedJSONSize(v any) int {
 	var buf bytes.Buffer
@@ -343,57 +352,62 @@ func encodedJSONSize(v any) int {
 
 func truncateLogEventForBudget(ev protocol.NormalizedEvent, budget int) protocol.NormalizedEvent {
 	ev.Truncated = true
-	if len(ev.Raw) > 0 {
-		ev.Raw = nil
-		if encodedJSONSize(ev) <= budget {
-			return ev
-		}
-	}
-	if ev.Text == "" {
-		return ev
-	}
-	base := ev
-	base.Text = ""
-	maxTextBytes := budget - encodedJSONSize(base)
-	if maxTextBytes <= 0 {
-		ev.Text = ""
-		return ev
-	}
+	ev.Raw = nil
 	orig := ev.Text
-	ev.Text = supervisor.TruncateUTF8(orig, maxTextBytes, logEventPreviewNotice)
 	if encodedJSONSize(ev) <= budget {
 		return ev
 	}
-	lo, hi := 0, maxTextBytes
-	best := ""
+	// Fix the suffix before searching so JSON escaping can only increase the size.
+	ev.Text = logEventPreviewNotice
+	if encodedJSONSize(ev) > budget {
+		ev.Text = ""
+		if encodedJSONSize(ev) > budget {
+			preview := protocol.NormalizedEvent{Seq: ev.Seq, Timestamp: ev.Timestamp, Kind: ev.Kind, Truncated: true}
+			if encodedJSONSize(preview) > budget {
+				// A corrupt archive can also contain an unbounded kind.
+				preview.Kind = ""
+			}
+			return preview
+		}
+	}
+	suffix := ev.Text
+	// A prefix longer than the entire budget cannot fit, even without escaping.
+	lo, hi := 0, min(len(orig), budget)
+	best := suffix
 	for lo <= hi {
 		mid := lo + (hi-lo)/2
-		ev.Text = supervisor.TruncateUTF8(orig, mid, logEventPreviewNotice)
+		cut := mid
+		for cut > 0 && cut < len(orig) && !utf8.RuneStart(orig[cut]) {
+			cut--
+		}
+		ev.Text = orig[:cut] + suffix
 		if encodedJSONSize(ev) <= budget {
 			best = ev.Text
 			lo = mid + 1
 		} else {
-			hi = mid - 1
+			hi = cut - 1
 		}
+	}
+	if suffix == "" {
+		best = strings.Clone(best)
 	}
 	ev.Text = best
 	return ev
 }
 
 func (e *Engine) Logs(ctx context.Context, req protocol.LogsRequest) (protocol.LogsResponse, error) {
-	resp, _, err := e.readLogs(ctx, req, defaultLogsPageMaxBytes)
+	resp, _, err := e.readLogs(ctx, req, defaultLogsPageMaxBytes, true)
 	return resp, err
 }
 
-// ReplayLogs pages normalized events for live-follow replay without applying
-// the paged preview byte budget, and returns the active writer's done channel
-// sampled before reading disk so callers can wait for writer closure before
-// draining final events.
+// ReplayLogs batches full events for live follow, allowing one oversized event
+// per batch. The writer's done channel is sampled before reading disk so callers
+// can wait for writer closure before draining final events.
 func (e *Engine) ReplayLogs(ctx context.Context, req protocol.LogsRequest) (protocol.LogsResponse, <-chan struct{}, error) {
-	return e.readLogs(ctx, req, 0)
+	return e.readLogs(ctx, req, replayLogsPageMaxBytes, false)
 }
 
-func (e *Engine) readLogs(ctx context.Context, req protocol.LogsRequest, maxPageBytes int) (protocol.LogsResponse, <-chan struct{}, error) {
+func (e *Engine) readLogs(ctx context.Context, req protocol.LogsRequest, maxPageBytes int, truncateFirst bool) (protocol.LogsResponse, <-chan struct{}, error) {
 	if req.Raw && req.Stderr {
 		return protocol.LogsResponse{}, nil, &protocol.ErrorBody{
 			Code:    "invalid_argument",
@@ -422,56 +436,108 @@ func (e *Engine) readLogs(ctx context.Context, req protocol.LogsRequest, maxPage
 	// guarantees events.ndjson was already flushed and closed before this read.
 	writerDone := e.dispatchWriterDone(d.ID)
 	allowIncompleteTail := d.ExecStatus.IsTerminal() && writerDone == nil
-	paged, err := readPagedLines(filepath.Join(d.ArtifactDir, name), cursor, req.Limit, allowIncompleteTail)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return protocol.LogsResponse{}, nil, &protocol.ErrorBody{Code: "read_failed", Message: err.Error()}
-	}
-	resp := protocol.LogsResponse{
-		DispatchID:     d.ID,
-		ExecStatus:     d.ExecStatus,
-		NextCursor:     paged.nextCursor,
-		HasMore:        paged.hasMore,
-		IncompleteTail: paged.incompleteTail,
-	}
-	if errors.Is(err, os.ErrNotExist) && d.ExecStatus.IsTerminal() {
-		resp.Note = "Log file is not present on disk (may have been reclaimed by `forkeep gc --artifacts` or never written)."
-	}
-	if req.Raw || req.Stderr {
-		resp.RawLines = paged.lines
+	resp := protocol.LogsResponse{DispatchID: d.ID, ExecStatus: d.ExecStatus, NextCursor: cursor}
+	f, err := os.Open(filepath.Join(d.ArtifactDir, name))
+	if errors.Is(err, os.ErrNotExist) {
+		if d.ExecStatus.IsTerminal() {
+			resp.Note = "Log file is not present on disk (may have been reclaimed by `forkeep gc --artifacts` or never written)."
+		}
 		return resp, writerDone, nil
 	}
-	usedBytes := 2 // JSON array brackets "[]"
-	var consumed int64
-	for i, line := range paged.lines {
-		var ev protocol.NormalizedEvent
-		if json.Unmarshal([]byte(line), &ev) != nil {
-			resp.MalformedLines++
-			consumed = int64(i + 1)
+	if err == nil {
+		defer f.Close()
+		err = readLogPage(f, req, allowIncompleteTail, maxPageBytes, truncateFirst, &resp)
+	}
+	if err != nil {
+		return protocol.LogsResponse{}, nil, &protocol.ErrorBody{Code: "read_failed", Message: err.Error()}
+	}
+	return resp, writerDone, nil
+}
+
+func readLogPage(src io.Reader, req protocol.LogsRequest, allowIncompleteTail bool, maxPageBytes int, truncateFirst bool, resp *protocol.LogsResponse) error {
+	r := bufio.NewReaderSize(src, 64*1024)
+	raw := req.Raw || req.Stderr
+	lineLimit := maxStructuredEventLineBytes
+	used := 2 // JSON array brackets
+	if raw {
+		lineLimit = maxRawLogLineBytes
+		used = 0
+	}
+	cursor := resp.NextCursor
+	var line []byte
+	var eof bool
+	for idx := int64(0); !eof; idx++ {
+		limit := lineLimit
+		if idx < cursor || idx-cursor == int64(req.Limit) {
+			limit = 0 // Skip history or check whether another complete line exists.
+		}
+		var oversized bool
+		var err error
+		line, oversized, err = readLogLine(r, line, limit)
+		eof = err == io.EOF
+		if eof {
+			if len(line) == 0 && !oversized {
+				return nil
+			}
+			if !allowIncompleteTail {
+				resp.IncompleteTail = idx >= cursor
+				return nil
+			}
+		} else if err != nil {
+			return err
+		}
+		if idx < cursor {
 			continue
 		}
-		if maxPageBytes > 0 {
-			evSize := encodedJSONSize(ev)
-			sep := 0
-			if len(resp.Events) > 0 {
-				sep = 1
+		if limit == 0 {
+			resp.HasMore = true
+			return nil
+		}
+		if !oversized {
+			line = bytes.TrimRight(line, "\r")
+		}
+		if raw {
+			text := strings.ToValidUTF8(string(line), "\uFFFD")
+			truncatedLine := oversized || len(text) > maxRawLogLineBytes
+			if truncatedLine {
+				prefixBytes := maxRawLogLineBytes - len(rawLogPreviewNotice)
+				text = supervisor.TruncateUTF8(text, prefixBytes, "") + rawLogPreviewNotice
 			}
-			if len(resp.Events) > 0 && usedBytes+sep+evSize > maxPageBytes {
+			if len(resp.RawLines) > 0 && used+len(text) > maxRawLogsPageBytes {
 				resp.HasMore = true
-				resp.IncompleteTail = false
-				break
+				return nil
 			}
-			if usedBytes+evSize > maxPageBytes {
-				ev = truncateLogEventForBudget(ev, maxPageBytes-usedBytes)
-				evSize = encodedJSONSize(ev)
+			if truncatedLine {
 				resp.PreviewTruncated = true
 			}
-			usedBytes += sep + evSize
+			resp.RawLines = append(resp.RawLines, text)
+			used += len(text)
+			resp.NextCursor++
+			continue
 		}
+		var ev protocol.NormalizedEvent
+		if oversized || json.Unmarshal(line, &ev) != nil {
+			resp.MalformedLines++
+			resp.NextCursor++
+			continue
+		}
+		size := encodedJSONSize(ev)
+		if len(resp.Events) > 0 {
+			used++ // comma
+			if used+size > maxPageBytes {
+				resp.HasMore = true
+				return nil
+			}
+		} else if truncateFirst && used+size > maxPageBytes {
+			ev = truncateLogEventForBudget(ev, maxPageBytes-used)
+			size = encodedJSONSize(ev)
+			resp.PreviewTruncated = true
+		}
+		used += size
 		resp.Events = append(resp.Events, ev)
-		consumed = int64(i + 1)
+		resp.NextCursor++
 	}
-	resp.NextCursor = cursor + consumed
-	return resp, writerDone, nil
+	return nil
 }
 
 func (e *Engine) Diff(ctx context.Context, req protocol.DiffRequest) (protocol.DiffResponse, error) {

@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -567,61 +566,24 @@ func truncateRunes(s string, maxRunes int) string {
 	return string(runes[:maxRunes])
 }
 
-type pagedLinesResult struct {
-	lines          []string
-	nextCursor     int64
-	hasMore        bool
-	incompleteTail bool
-}
-
-func readPagedLines(path string, cursor int64, limit int, allowIncompleteTail bool) (pagedLinesResult, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return pagedLinesResult{nextCursor: cursor}, err
-	}
-	defer f.Close()
-	r := bufio.NewReaderSize(f, 64*1024)
-	var out []string
-	for idx := int64(0); ; idx++ {
-		line, err := r.ReadString('\n')
-		if err != nil && !errors.Is(err, io.EOF) {
-			return pagedLinesResult{nextCursor: cursor}, err
+// readLogLine drains one physical line, retaining at most limit bytes. A zero
+// limit skips a line without allocating. EOF can accompany a final partial line.
+func readLogLine(r *bufio.Reader, buf []byte, limit int) (line []byte, oversized bool, err error) {
+	line = buf[:0]
+	for {
+		chunk, err := r.ReadSlice('\n')
+		if err == nil {
+			chunk = chunk[:len(chunk)-1]
 		}
-		eof := errors.Is(err, io.EOF)
-		if eof && line == "" {
-			return pagedLinesResult{lines: out, nextCursor: cursor + int64(len(out))}, nil
+		if n := limit - len(line); len(chunk) > n {
+			oversized = true
+			chunk = chunk[:n]
 		}
-		if eof && !strings.HasSuffix(line, "\n") && !allowIncompleteTail {
-			// While the dispatch is still writable, hold back an unterminated trailing line
-			// so long (>64 KiB) chunks are never emitted half-written and skipped on the next page.
-			return pagedLinesResult{
-				lines:          out,
-				nextCursor:     cursor + int64(len(out)),
-				hasMore:        false,
-				incompleteTail: idx >= cursor,
-			}, nil
-		}
-		line = strings.TrimRight(line, "\r\n")
-		if idx < cursor {
-			if eof {
-				return pagedLinesResult{lines: out, nextCursor: cursor}, nil
-			}
+		line = append(line, chunk...)
+		if err == bufio.ErrBufferFull {
 			continue
 		}
-		if len(out) == limit {
-			return pagedLinesResult{
-				lines:      out,
-				nextCursor: cursor + int64(len(out)),
-				hasMore:    true,
-			}, nil
-		}
-		out = append(out, line)
-		if eof {
-			return pagedLinesResult{
-				lines:      out,
-				nextCursor: cursor + int64(len(out)),
-			}, nil
-		}
+		return line, oversized, err
 	}
 }
 

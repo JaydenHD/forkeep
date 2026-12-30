@@ -1170,7 +1170,7 @@ func unconfirmedStopNextSteps(dispatchID, taskID string) []string {
 	}
 	return []string{
 		check,
-		fmt.Sprintf("Retry `forkeep stop %s` or terminate the lingering process group manually if it remains active.", dispatchID),
+		fmt.Sprintf("Re-run `forkeep stop %s` to re-check exit status, and verify process identity for dispatch %s before taking manual action.", dispatchID, dispatchID),
 	}
 }
 
@@ -1327,7 +1327,7 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 					summaryReplaced = true
 					switch {
 					case res.SkippedOversizedStdout:
-						summary = "(completed with oversized stdout event (>16 MiB) skipped; inspect raw stdout with `forkeep logs --raw`)"
+						summary = "(completed with an oversized stdout line or normalized event skipped; inspect raw.stdout.log in artifact_dir)"
 					case res.PartialMessage != "":
 						summary = "(completed without a confirmed final answer; only pre-tool/commentary text was observed — inspect final_message_path or `forkeep logs`)"
 					default:

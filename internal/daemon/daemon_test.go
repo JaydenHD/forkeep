@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/QuakeWang/forkeep/internal/config"
 	"github.com/QuakeWang/forkeep/internal/driver"
@@ -212,7 +214,10 @@ func TestGCArtifactsRPC(t *testing.T) {
 	// Concurrent GET /v1/logs?follow=1 replay across >1 page (201 events) vs POST /v1/gc/artifacts
 	// must observe either all 201 events or 0 events, never a truncated partial replay.
 	const numEvents = 201
-	payload := strings.Repeat(`{"seq":1,"kind":"message","text":"ok"}`+"\n", numEvents)
+	var payload strings.Builder
+	for seq := 1; seq <= numEvents; seq++ {
+		fmt.Fprintf(&payload, "{\"seq\":%d,\"kind\":\"message\",\"text\":\"ok\"}\n", seq)
+	}
 	ids := make([]string, 8)
 	for i := range ids {
 		id := fmt.Sprintf("disp_conc_%d", i)
@@ -224,7 +229,7 @@ func TestGCArtifactsRPC(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dDir, "raw.stdout.log"), []byte("out"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(dDir, "events.ndjson"), []byte(payload), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dDir, "events.ndjson"), []byte(payload.String()), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		tk := protocol.Task{ID: "task_" + id, Status: protocol.TaskClosed, Placement: protocol.PlacementCurrent}
@@ -727,6 +732,92 @@ func TestRemoveStaleSocketConservativeCleanup(t *testing.T) {
 	}
 }
 
+type healthResponse string
+
+func (body healthResponse) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
+}
+
+func TestHealthRejectsMissingOrUnhealthyStatus(t *testing.T) {
+	for _, body := range []string{
+		`{"ok":true}`,
+		`{"ok":true,"result":null}`,
+		`{"ok":true,"result":{"status":"unhealthy"}}`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			_, paths := testPaths(t, "sm-status-*")
+			client := NewClient(paths)
+			client.http.Transport = healthResponse(body)
+			ctx := context.Background()
+			if _, err := client.Health(ctx); ClassifyProbeError(err) != ProbeUnhealthy {
+				t.Fatalf("expected unhealthy probe, got %v", err)
+			}
+			var eb *protocol.ErrorBody
+			if err := client.EnsureStarted(ctx); !errors.As(err, &eb) || eb.Code != "daemon_unavailable" {
+				t.Fatalf("expected daemon_unavailable, got %v", err)
+			}
+			if _, err := os.Stat(paths.DaemonLog); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unexpected daemon launch, stat daemon.log: %v", err)
+			}
+		})
+	}
+}
+
+func TestStartupCanceledDuringProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		cancelDial int
+		probe      func(*Client, context.Context) (protocol.HealthCheckResponse, error)
+	}{
+		{"initial", 1, nil},
+		{"after_flock", 2, nil},
+		{"start_daemon", 1, (*Client).startDaemon},
+		{"post_launch_poll", 1, (*Client).waitForHealth},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, paths := testPaths(t, "sm-cancel-*")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			client := NewClient(paths)
+			dials := 0
+			client.http.Transport = &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+				dials++
+				if dials == tc.cancelDial {
+					cancel()
+					return nil, context.Canceled
+				}
+				return nil, syscall.ENOENT
+			}}
+			var err error
+			if tc.probe == nil {
+				err = client.EnsureStarted(ctx)
+			} else {
+				_, err = tc.probe(client, ctx)
+			}
+			if err != context.Canceled {
+				t.Fatalf("expected context.Canceled, got %T: %v", err, err)
+			}
+			if _, err := os.Stat(paths.DaemonLog); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unexpected daemon launch, stat daemon.log: %v", err)
+			}
+		})
+	}
+}
+
+func TestWaitForHealthStopsOnAccessDenied(t *testing.T) {
+	_, paths := testPaths(t, "sm-denied-*")
+	client := NewClient(paths)
+	client.http.Transport = &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+		return nil, syscall.EACCES
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	var body *protocol.ErrorBody
+	if _, err := client.waitForHealth(ctx); !errors.As(err, &body) || body.Code != "sandbox_access_denied" {
+		t.Fatalf("expected sandbox_access_denied, got %v", err)
+	}
+}
+
 func TestEnsureStartedBoundedDeadlineWithHeldFlock(t *testing.T) {
 	_, paths := testPaths(t, "sm-flock-*")
 	if err := config.EnsureDirs(paths); err != nil {
@@ -772,7 +863,7 @@ func TestStreamLogsFollowConsistentWithBudgetedReplay(t *testing.T) {
 	_, client, _ := startTestDaemon(t, paths)
 	ctx := context.Background()
 
-	// Seed a terminal dispatch with multiple large (>35 KiB) events so replay spans multiple 64 KiB pages.
+	// Replay spans two 200-event pages and preserves events larger than a paged preview.
 	st, err := store.Open(paths.DBPath)
 	if err != nil {
 		t.Fatal(err)
@@ -788,8 +879,14 @@ func TestStreamLogsFollowConsistentWithBudgetedReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	var lines strings.Builder
-	for seq := int64(1); seq <= 3; seq++ {
-		b, _ := json.Marshal(protocol.NormalizedEvent{Seq: seq, Timestamp: 100 + seq, Kind: protocol.EventMessage, Text: strings.Repeat("x", 35*1024)})
+	var wantSeqs []int64
+	for seq := int64(1); seq <= 205; seq++ {
+		wantSeqs = append(wantSeqs, seq)
+		text := "ok"
+		if seq == 1 || seq == 200 || seq == 201 {
+			text = strings.Repeat("x", 70*1024)
+		}
+		b, _ := json.Marshal(protocol.NormalizedEvent{Seq: seq, Timestamp: 100 + seq, Kind: protocol.EventMessage, Text: text})
 		lines.Write(b)
 		lines.WriteByte('\n')
 	}
@@ -805,8 +902,8 @@ func TestStreamLogsFollowConsistentWithBudgetedReplay(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("StreamLogs failed: %v", err)
 	}
-	if !slices.Equal(gotSeqs, []int64{1, 2, 3}) {
-		t.Fatalf("expected all 3 events without drops or duplicates, got %v", gotSeqs)
+	if !slices.Equal(gotSeqs, wantSeqs) {
+		t.Fatalf("expected all 205 events without drops or duplicates, got %v", gotSeqs)
 	}
 }
 
@@ -870,6 +967,190 @@ func TestStartDaemonPostFlockRefusesUnhealthyAndExpiredCtx(t *testing.T) {
 	}
 	if _, err := os.Stat(pathsExp.DaemonLog); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected no daemon spawn on expired ctx, stat err=%v", err)
+	}
+}
+
+func setupStoppedLogDispatch(t *testing.T) (*engine.Engine, protocol.Dispatch) {
+	t.Helper()
+	_, paths := testPaths(t, "sm-follow-gap-*")
+	st, err := store.Open(paths.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	eng := engine.New(st, driver.NewRegistry(), config.Config{}, paths)
+	task := protocol.Task{ID: "task_gap", Status: protocol.TaskDormant}
+	disp := protocol.Dispatch{ID: "disp_gap", TaskID: task.ID, SeqNo: 1, ArtifactDir: t.TempDir(), ExecStatus: protocol.ExecStopped}
+	if err := st.CreateTaskAndDispatch(context.Background(), task, disp, false); err != nil {
+		t.Fatal(err)
+	}
+	return eng, disp
+}
+
+func TestRawLogUTF8BudgetRoundTrip(t *testing.T) {
+	eng, disp := setupStoppedLogDispatch(t)
+	const limit = 2 << 20
+	// Separate invalid bytes so each one expands to a replacement rune.
+	contents := "first\n" + strings.Repeat("\xffx", limit/4+1) + "\n"
+	for _, name := range []string{"raw.stdout.log", "raw.stderr.log"} {
+		path := filepath.Join(disp.ArtifactDir, name)
+		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		read := func(cursor int64) protocol.LogsResponse {
+			t.Helper()
+			req := protocol.LogsRequest{DispatchID: disp.ID, Cursor: cursor, Raw: name == "raw.stdout.log", Stderr: name == "raw.stderr.log"}
+			body, err := json.Marshal(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := httptest.NewRecorder()
+			handleJSON(eng.Logs)(w, httptest.NewRequest(http.MethodPost, "/v1/logs", bytes.NewReader(body)))
+			var env struct {
+				OK     bool                  `json:"ok"`
+				Result protocol.LogsResponse `json:"result"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil || !env.OK {
+				t.Fatalf("%s: invalid logs response: %v", name, err)
+			}
+			return env.Result
+		}
+		first := read(0)
+		if !slices.Equal(first.RawLines, []string{"first"}) || first.NextCursor != 1 || !first.HasMore || first.PreviewTruncated {
+			t.Fatalf("%s: unexpected first page: cursor=%d more=%v truncated=%v", name, first.NextCursor, first.HasMore, first.PreviewTruncated)
+		}
+		second := read(first.NextCursor)
+		if len(second.RawLines) != 1 || !second.PreviewTruncated || second.NextCursor != 2 || second.HasMore {
+			t.Fatalf("%s: unexpected second page: cursor=%d truncated=%v", name, second.NextCursor, second.PreviewTruncated)
+		}
+		line := second.RawLines[0]
+		if !utf8.ValidString(line) || len(line) > limit || !strings.HasPrefix(line, "\uFFFDx") || !strings.Contains(line, "[truncated;") {
+			t.Fatalf("%s: invalid decoded preview, size=%d", name, len(line))
+		}
+		if data, err := os.ReadFile(path); err != nil || string(data) != contents {
+			t.Fatalf("%s: archive changed: %v", name, err)
+		}
+	}
+}
+
+type logFlushRecorder struct {
+	*httptest.ResponseRecorder
+	onFlush func()
+}
+
+func (w *logFlushRecorder) Flush() {
+	w.ResponseRecorder.Flush()
+	w.onFlush()
+}
+
+func TestLogsFollowLiveOnlyEventDoesNotAdvanceDiskCursor(t *testing.T) {
+	eng, disp := setupStoppedLogDispatch(t)
+	f, err := os.Create(filepath.Join(disp.ArtifactDir, "events.ndjson"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	enc := json.NewEncoder(f)
+	if err := enc.Encode(protocol.NormalizedEvent{Seq: 1}); err != nil {
+		t.Fatal(err)
+	}
+	sub := make(chan protocol.NormalizedEvent, 1)
+	done := make(chan struct{})
+	w := &logFlushRecorder{ResponseRecorder: httptest.NewRecorder()}
+	var flushes int
+	w.onFlush = func() {
+		flushes++
+		switch flushes {
+		case 1:
+			// The second event was published even though its disk write failed.
+			sub <- protocol.NormalizedEvent{Seq: 2}
+		case 2:
+			// Settle before the third event reaches the subscriber.
+			if err := enc.Encode(protocol.NormalizedEvent{Seq: 3}); err != nil {
+				t.Fatal(err)
+			}
+			close(done)
+		}
+	}
+	replay := func(ctx context.Context, req protocol.LogsRequest) (protocol.LogsResponse, <-chan struct{}, error) {
+		page, _, err := eng.ReplayLogs(ctx, req)
+		if req.Cursor == 0 {
+			return page, done, err
+		}
+		return page, nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	r := httptest.NewRequest(http.MethodGet, "/v1/logs?follow=1", nil).WithContext(ctx)
+	streamLogs(w, r, disp.ID, sub, replay)
+	checkLogSequences(t, w.Body, []int64{1, 2, 3})
+}
+
+func TestLogsFollowMalformedLineBeforeLiveEvents(t *testing.T) {
+	eng, disp := setupStoppedLogDispatch(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	f, err := os.Create(filepath.Join(disp.ArtifactDir, "events.ndjson"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := fmt.Fprintln(f, "malformed"); err != nil {
+		t.Fatal(err)
+	}
+	enc := json.NewEncoder(f)
+	if err := enc.Encode(protocol.NormalizedEvent{Seq: 1, Kind: protocol.EventMessage}); err != nil {
+		t.Fatal(err)
+	}
+
+	sub := make(chan protocol.NormalizedEvent, 2)
+	done := make(chan struct{})
+	replay := func(ctx context.Context, req protocol.LogsRequest) (protocol.LogsResponse, <-chan struct{}, error) {
+		page, _, err := eng.ReplayLogs(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if req.Cursor == 0 {
+			// Queue both live events after the initial disk read and before writer closure.
+			for _, seq := range []int64{2, 3} {
+				ev := protocol.NormalizedEvent{Seq: seq, Kind: protocol.EventMessage}
+				if err := enc.Encode(ev); err != nil {
+					t.Fatal(err)
+				}
+				sub <- ev
+			}
+			return page, done, nil
+		}
+		if req.Cursor != 2 {
+			t.Fatalf("expected replay from physical line 2, got %d", req.Cursor)
+		}
+		return page, nil, nil
+	}
+	w := &logFlushRecorder{ResponseRecorder: httptest.NewRecorder()}
+	w.onFlush = func() {
+		if len(sub) == 0 && done != nil {
+			close(done)
+			done = nil
+		}
+	}
+	r := httptest.NewRequest(http.MethodGet, "/v1/logs?follow=1", nil).WithContext(ctx)
+	streamLogs(w, r, disp.ID, sub, replay)
+	checkLogSequences(t, w.Body, []int64{1, 2, 3})
+}
+
+func checkLogSequences(t *testing.T, body io.Reader, want []int64) {
+	t.Helper()
+	var got []int64
+	dec := json.NewDecoder(body)
+	for dec.More() {
+		var ev protocol.NormalizedEvent
+		if err := dec.Decode(&ev); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, ev.Seq)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("expected sequences %v, got %v", want, got)
 	}
 }
 
@@ -957,7 +1238,10 @@ esac
 		}, &paged); err != nil {
 			t.Fatalf("paged /v1/logs: %v", err)
 		}
-		if !paged.PreviewTruncated || len(paged.Events) != 1 || !paged.Events[0].Truncated || len(paged.Events[0].Text) >= bigSize {
+		if len(paged.Events) != 1 {
+			t.Fatalf("expected one paged event, got %d", len(paged.Events))
+		}
+		if !paged.PreviewTruncated || !paged.Events[0].Truncated || len(paged.Events[0].Text) >= bigSize {
 			t.Fatalf("expected paged /v1/logs preview truncation, got preview_truncated=%t len=%d event_len=%d",
 				paged.PreviewTruncated, len(paged.Events), len(paged.Events[0].Text))
 		}

@@ -311,6 +311,27 @@ func TestVersionDiagnostics(t *testing.T) {
 	}
 }
 
+func TestDaemonStatusCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	paths := startFakeDaemon(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cancel()
+	}))
+	var out bytes.Buffer
+	c := command{
+		FlagSet: flag.NewFlagSet("daemon", flag.ContinueOnError),
+		args:    []string{"status"},
+		client:  daemon.NewClient(paths),
+		asJSON:  true,
+		encoder: json.NewEncoder(&out),
+	}
+	var env protocol.Envelope
+	if code := c.daemon(ctx, paths); code == 0 || json.Unmarshal(out.Bytes(), &env) != nil ||
+		env.OK || env.Error == nil || env.Error.Code != "canceled" || strings.Contains(out.String(), "unreachable") {
+		t.Fatalf("status: exit=%d stdout=%s", code, &out)
+	}
+}
+
 func TestDaemonStatusStopped(t *testing.T) {
 	paths := cliTestPaths(t)
 	var out, stderr bytes.Buffer
@@ -1024,7 +1045,8 @@ func TestStopExitCode(t *testing.T) {
 			!env.OK || json.Unmarshal(env.Result, &resp) != nil || resp.Confirmed != confirmed || stderr.Len() != 0 {
 			t.Errorf("json: exit=%d stdout=%s stderr=%s", code, &out, &stderr)
 		}
-		if !confirmed && len(resp.NextSteps) == 0 {
+		if !confirmed && (len(resp.NextSteps) != 2 || !strings.Contains(resp.NextSteps[1], "forkeep stop disp_1") ||
+			!strings.Contains(resp.NextSteps[1], "verify process identity")) {
 			t.Errorf("expected next_steps in unconfirmed stop JSON response: %+v", resp)
 		}
 	}
