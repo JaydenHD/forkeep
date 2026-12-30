@@ -872,3 +872,224 @@ func TestStartDaemonPostFlockRefusesUnhealthyAndExpiredCtx(t *testing.T) {
 		t.Fatalf("expected no daemon spawn on expired ctx, stat err=%v", err)
 	}
 }
+
+func TestLogsFollowReplayPreservesLargeEventsAndDrainsOnStop(t *testing.T) {
+	t.Run("large_event_live_matches_replay", func(t *testing.T) {
+		dir, paths := testPaths(t, "sm-follow-big-*")
+		gate := filepath.Join(dir, "emit-big")
+		binary := filepath.Join(dir, "fake-codex")
+		brief := filepath.Join(dir, "brief.md")
+		const bigSize = 90 * 1024
+		script := fmt.Sprintf(`#!/bin/sh
+case "$*" in
+  "exec --help") echo "--model" ;;
+  exec\ *)
+    cat >/dev/null
+    printf '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"ready"}}\n'
+    while [ ! -f %q ]; do sleep 0.01; done
+    python3 -c 'import json; print(json.dumps({"type":"item.completed","item":{"id":"m2","type":"agent_message","text":"a"*%d}}), flush=True)'
+    printf '{"type":"turn.completed"}\n'
+    ;;
+  *) exit 1 ;;
+esac
+`, gate, bigSize)
+		cfg := fmt.Sprintf(`{"agents":{"codex":{"binary":%q,"disable_mcp":false}}}`, binary)
+		for p, body := range map[string]string{binary: script, brief: "test", paths.ConfigPath: cfg} {
+			if err := os.WriteFile(p, []byte(body), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cancel, client, errCh := startTestDaemon(t, paths)
+		defer func() {
+			cancel()
+			if err := <-errCh; err != nil {
+				t.Errorf("daemon: %v", err)
+			}
+		}()
+
+		ctx, timeoutCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer timeoutCancel()
+		var spawnResp protocol.SpawnResponse
+		if err := client.Call(ctx, "/v1/spawn", protocol.SpawnRequest{
+			Agent: "codex", Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: dir,
+		}, &spawnResp); err != nil {
+			t.Fatalf("spawn: %v", err)
+		}
+
+		var liveEvents []protocol.NormalizedEvent
+		if err := client.StreamLogs(ctx, spawnResp.DispatchID, func(ev protocol.NormalizedEvent) {
+			liveEvents = append(liveEvents, ev)
+			if ev.Text == "ready" {
+				_ = os.WriteFile(gate, nil, 0o600)
+			}
+		}); err != nil {
+			t.Fatalf("live StreamLogs: %v", err)
+		}
+		var liveBig protocol.NormalizedEvent
+		for _, ev := range liveEvents {
+			if len(ev.Text) == bigSize {
+				liveBig = ev
+				break
+			}
+		}
+		if liveBig.Seq == 0 || liveBig.Truncated {
+			t.Fatalf("expected full %d-byte live event, got events=%d big=%+v", bigSize, len(liveEvents), liveBig)
+		}
+
+		// Reconnect (pure replay from disk): must return the identical full event for the same seq.
+		var replayBig protocol.NormalizedEvent
+		if err := client.StreamLogs(ctx, spawnResp.DispatchID, func(ev protocol.NormalizedEvent) {
+			if ev.Seq == liveBig.Seq {
+				replayBig = ev
+			}
+		}); err != nil {
+			t.Fatalf("replay StreamLogs: %v", err)
+		}
+		if replayBig.Text != liveBig.Text || replayBig.Truncated {
+			t.Fatalf("replay mismatch for seq %d: replay len=%d truncated=%t, live len=%d",
+				liveBig.Seq, len(replayBig.Text), replayBig.Truncated, len(liveBig.Text))
+		}
+
+		// Paged POST /v1/logs must still apply the 64 KiB preview budget.
+		var paged protocol.LogsResponse
+		if err := client.Call(ctx, "/v1/logs", protocol.LogsRequest{
+			DispatchID: spawnResp.DispatchID, Cursor: liveBig.Seq - 1, Limit: 10,
+		}, &paged); err != nil {
+			t.Fatalf("paged /v1/logs: %v", err)
+		}
+		if !paged.PreviewTruncated || len(paged.Events) != 1 || !paged.Events[0].Truncated || len(paged.Events[0].Text) >= bigSize {
+			t.Fatalf("expected paged /v1/logs preview truncation, got preview_truncated=%t len=%d event_len=%d",
+				paged.PreviewTruncated, len(paged.Events), len(paged.Events[0].Text))
+		}
+	})
+
+	t.Run("stop_drains_sigterm_final_event", func(t *testing.T) {
+		dir, paths := testPaths(t, "sm-follow-stop-*")
+		trapEntered := filepath.Join(dir, "trap-entered")
+		releaseLast := filepath.Join(dir, "release-last")
+		binary := filepath.Join(dir, "fake-codex")
+		brief := filepath.Join(dir, "brief.md")
+		script := fmt.Sprintf(`#!/bin/sh
+case "$*" in
+  "exec --help") echo "--model" ;;
+  exec\ *)
+    cat >/dev/null
+    trap 'touch %q; while [ ! -f %q ]; do sleep 0.01; done; printf '\''{"type":"item.completed","item":{"id":"m2","type":"agent_message","text":"last"}}\n'\''; exit 0' TERM
+    printf '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"first"}}\n'
+    sleep 30 &
+    wait $!
+    ;;
+  *) exit 1 ;;
+esac
+`, trapEntered, releaseLast)
+		cfg := fmt.Sprintf(`{"agents":{"codex":{"binary":%q,"disable_mcp":false}}}`, binary)
+		for p, body := range map[string]string{binary: script, brief: "test", paths.ConfigPath: cfg} {
+			if err := os.WriteFile(p, []byte(body), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cancel, client, errCh := startTestDaemon(t, paths)
+		defer func() {
+			cancel()
+			if err := <-errCh; err != nil {
+				t.Errorf("daemon: %v", err)
+			}
+		}()
+
+		ctx, timeoutCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer timeoutCancel()
+		var spawnResp protocol.SpawnResponse
+		if err := client.Call(ctx, "/v1/spawn", protocol.SpawnRequest{
+			Agent: "codex", Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: dir,
+		}, &spawnResp); err != nil {
+			t.Fatalf("spawn: %v", err)
+		}
+
+		// Wait until "first" is persisted on disk.
+		waitDeadline := time.Now().Add(5 * time.Second)
+		for {
+			var paged protocol.LogsResponse
+			if err := client.Call(ctx, "/v1/logs", protocol.LogsRequest{DispatchID: spawnResp.DispatchID}, &paged); err == nil && len(paged.Events) >= 1 {
+				break
+			}
+			if time.Now().After(waitDeadline) {
+				t.Fatal("timed out waiting for first event on disk")
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+
+		// Trigger Stop; StopDispatch marks exec_status=stopped before the worker finishes its SIGTERM handler.
+		stopDone := make(chan protocol.StopResponse, 1)
+		stopErr := make(chan error, 1)
+		go func() {
+			var sr protocol.StopResponse
+			if err := client.Call(ctx, "/v1/stop", protocol.StopRequest{DispatchID: spawnResp.DispatchID}, &sr); err != nil {
+				stopErr <- err
+				return
+			}
+			stopDone <- sr
+		}()
+
+		// Wait until the worker is paused inside its SIGTERM handler (so DB is stopped, writer still open, "last" not yet emitted).
+		for {
+			if _, err := os.Stat(trapEntered); err == nil {
+				break
+			}
+			if time.Now().After(waitDeadline) {
+				t.Fatal("timed out waiting for worker to enter SIGTERM trap")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		// Start follow now: ExecStatus is already stopped and events.ndjson ends at a newline after "first",
+		// yet follow must wait for writer closure and drain "last".
+		firstSeen := make(chan struct{}, 1)
+		var gotTexts []string
+		followDone := make(chan error, 1)
+		go func() {
+			followDone <- client.StreamLogs(ctx, spawnResp.DispatchID, func(ev protocol.NormalizedEvent) {
+				if ev.Text != "" {
+					gotTexts = append(gotTexts, ev.Text)
+					if ev.Text == "first" {
+						select {
+						case firstSeen <- struct{}{}:
+						default:
+						}
+					}
+				}
+			})
+		}()
+
+		select {
+		case <-firstSeen:
+		case err := <-followDone:
+			t.Fatalf("StreamLogs exited before emitting first: err=%v texts=%v", err, gotTexts)
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for first event from StreamLogs")
+		}
+		// Ensure StreamLogs stays open while the writer is still alive, then release the SIGTERM handler.
+		select {
+		case err := <-followDone:
+			t.Fatalf("StreamLogs exited prematurely before writer closed: err=%v texts=%v", err, gotTexts)
+		case <-time.After(40 * time.Millisecond):
+		}
+		if err := os.WriteFile(releaseLast, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := <-followDone; err != nil {
+			t.Fatalf("StreamLogs error: %v", err)
+		}
+		select {
+		case err := <-stopErr:
+			t.Fatalf("stop error: %v", err)
+		case sr := <-stopDone:
+			if !sr.Confirmed {
+				t.Fatalf("expected stop confirmed=true, got %+v", sr)
+			}
+		}
+		if !slices.Equal(gotTexts, []string{"first", "last"}) {
+			t.Fatalf("expected follow to drain [first last], got %v", gotTexts)
+		}
+	})
+}

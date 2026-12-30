@@ -697,25 +697,28 @@ func TestRunErrorPrecedenceAndRecovery(t *testing.T) {
 
 func TestRunTruncatedFailurePreservation(t *testing.T) {
 	msg := strings.Repeat("\u20ac", 1700) + " Request violates our usage policy"
-	headMsg := "Request violates our usage policy " + strings.Repeat("\u20ac", 1700)
-	overRingHeadMsg := "Request violates our usage policy " + strings.Repeat("x", maxStderrTailBytes+2048)
+	const endMarker = "END_MARKER_42"
+	headMsg := "Request violates our usage policy " + strings.Repeat("\u20ac", 1700) + " " + endMarker
+	overRingHeadMsg := "Request violates our usage policy " + strings.Repeat("x", maxStderrTailBytes+2048) + " " + endMarker
 	const policy, denied = protocol.FailureSafetyPolicy, protocol.FailurePermissionDenied
 	codex := `{"type":"turn.failed","error":{"message":"` + msg + `"}}`
 	agy := `{"event":"result","result":{"status":"ERROR","error":"` + msg + `"`
 	for _, tc := range []struct {
-		agent, line string
-		status      protocol.ExecStatus
-		want        protocol.FailureKind
-		stderrTail  bool
+		agent, line  string
+		status       protocol.ExecStatus
+		want         protocol.FailureKind
+		stderrTail   bool
+		stderrPrefix bool
 	}{
-		{"codex", codex, protocol.ExecCrashed, policy, false},
-		{"codex", codex, protocol.ExecTimedOut, policy, false},
-		{"codex", `{"type":"turn.failed"}'; echo '` + msg + `' >&2; true '`, protocol.ExecCrashed, policy, true},
-		{"codex", `{"type":"turn.failed"}'; echo '` + headMsg + `' >&2; true '`, protocol.ExecCrashed, policy, false},
-		{"codex", `{"type":"turn.failed"}'; echo '` + overRingHeadMsg + `' >&2; true '`, protocol.ExecCrashed, policy, false},
-		{"agy", agy + `}}`, protocol.ExecCrashed, policy, false},
-		{"agy", agy + `,"denied_actions":["command"]}}`, protocol.ExecCrashed, denied, false},
-		{"agy", agy + `,"denied_actions":["command"]}}`, protocol.ExecTimedOut, denied, false},
+		{"codex", codex, protocol.ExecCrashed, policy, false, false},
+		{"codex", codex, protocol.ExecTimedOut, policy, false, false},
+		{"codex", `{"type":"turn.failed"}'; echo '` + msg + `' >&2; true '`, protocol.ExecCrashed, policy, true, false},
+		{"codex", `{"type":"turn.failed"}'; echo '` + headMsg + `' >&2; true '`, protocol.ExecCrashed, policy, false, true},
+		{"codex", `{"type":"turn.failed"}'; echo '` + overRingHeadMsg + `' >&2; true '`, protocol.ExecCrashed, policy, false, true},
+		{"codex", `{"type":"turn.failed"}'; echo '` + overRingHeadMsg + `' >&2; true '`, protocol.ExecTimedOut, policy, false, true},
+		{"agy", agy + `}}`, protocol.ExecCrashed, policy, false, false},
+		{"agy", agy + `,"denied_actions":["command"]}}`, protocol.ExecCrashed, denied, false, false},
+		{"agy", agy + `,"denied_actions":["command"]}}`, protocol.ExecTimedOut, denied, false, false},
 	} {
 		script, timeout := "echo '"+tc.line+"'", 5*time.Second
 		if tc.status == protocol.ExecTimedOut {
@@ -729,16 +732,22 @@ func TestRunTruncatedFailurePreservation(t *testing.T) {
 		kind, retry := protocol.ClassifyFailure(res.ExecStatus, tc.agent, res.ErrorMessage)
 		hasNotice := strings.HasSuffix(res.ErrorMessage, summaryTruncationNotice)
 		hasPrefix := strings.HasPrefix(res.ErrorMessage, protocol.SafetyPolicyRejectedPrefix) == (tc.want == policy)
-		if tc.stderrTail {
+		switch {
+		case tc.stderrTail:
 			// Tail-truncated stderr preserves the policy phrase at the end directly.
 			hasNotice = strings.HasPrefix(res.ErrorMessage, stderrTruncationNotice)
 			hasPrefix = strings.Contains(res.ErrorMessage, "violates our usage policy")
+		case tc.stderrPrefix:
+			// Policy prefix reserves budget before stderr tail truncation so both the stderr hint and final marker survive.
+			hasNotice = strings.Contains(res.ErrorMessage, stderrTruncationNotice) &&
+				!strings.Contains(res.ErrorMessage, summaryTruncationNotice) &&
+				strings.HasSuffix(res.ErrorMessage, endMarker)
 		}
 		if res.ExecStatus != tc.status || kind != tc.want || retry == nil || *retry ||
 			!utf8.ValidString(res.ErrorMessage) || !hasNotice || !hasPrefix ||
 			(tc.want == policy && len(res.ErrorMessage) > MaxSummaryBytes) ||
 			(tc.status == protocol.ExecTimedOut && !strings.Contains(res.ErrorMessage, "wall timeout after provider error: ")) {
-			t.Errorf("%s %s: want %s, got %s/%s: %.120s", tc.agent, tc.status, tc.want, res.ExecStatus, kind, res.ErrorMessage)
+			t.Errorf("%s %s: want %s, got %s/%s: %.160s ... %.60s", tc.agent, tc.status, tc.want, res.ExecStatus, kind, res.ErrorMessage, res.ErrorMessage[max(0, len(res.ErrorMessage)-60):])
 		}
 	}
 }
@@ -1036,43 +1045,63 @@ func TestStderrTailBufferPreservesFinalErrorLine(t *testing.T) {
 
 func TestStderrPolicyEvidenceResetOnRecovery(t *testing.T) {
 	// A nonterminal policy line on stderr followed by a non-commentary recovery message
-	// and a subsequent unrelated crash (>8 KiB diagnostic stderr + exit 1) must classify
-	// as process_crashed (retryable=true), not stale safety_policy.
-	syncDir := t.TempDir()
-	recoveredGate := filepath.Join(syncDir, "recovered")
-	crashGate := filepath.Join(syncDir, "crash")
-	script := fmt.Sprintf(`echo "Request violates our usage policy" >&2
+	// and a subsequent unrelated crash (both short <8 KiB and long >8 KiB stderr) must
+	// scope stderr classification and error text to the recovery boundary.
+	for _, tc := range []struct {
+		name, postCrashCmd, wantTail string
+	}{
+		{
+			name:         "short_post_recovery_stderr",
+			postCrashCmd: `i=1; while [ $i -le 12 ]; do echo "diag line $i" >&2; i=$((i+1)); done`,
+			wantTail:     "diag line 12",
+		},
+		{
+			name:         "long_post_recovery_stderr",
+			postCrashCmd: `python3 -c 'import sys; sys.stderr.write(("unrelated diag " + "y"*200 + "\n")*50); sys.stderr.write("FATAL: unrelated OOM crash\n")'`,
+			wantTail:     "FATAL: unrelated OOM crash",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			syncDir := t.TempDir()
+			recoveredGate := filepath.Join(syncDir, "recovered")
+			crashGate := filepath.Join(syncDir, "crash")
+			script := fmt.Sprintf(`echo "Request violates our usage policy" >&2
 while [ ! -f %q ]; do sleep 0.01; done
 echo MSG
 while [ ! -f %q ]; do sleep 0.01; done
-python3 -c 'import sys; sys.stderr.write(("unrelated diag " + "y"*200 + "\n")*50); sys.stderr.write("FATAL: unrelated OOM crash\n")'
-exit 1`, recoveredGate, crashGate)
+%s
+exit 1`, recoveredGate, crashGate, tc.postCrashCmd)
 
-	res := Run(context.Background(), RunParams{
-		TaskID:      "task_stderr_recover",
-		DispatchID:  "disp_stderr_recover",
-		ArtifactDir: t.TempDir(),
-		WorkDir:     t.TempDir(),
-		Driver:      stubDriver{script: script},
-		WallTimeout: 10 * time.Second,
-		IdleTimeout: 10 * time.Second,
-		OnStderrLine: func(n int) {
-			if n == 1 {
-				_ = os.WriteFile(recoveredGate, nil, 0o600)
+			res := Run(context.Background(), RunParams{
+				TaskID:      "task_stderr_recover_" + tc.name,
+				DispatchID:  "disp_stderr_recover_" + tc.name,
+				ArtifactDir: t.TempDir(),
+				WorkDir:     t.TempDir(),
+				Driver:      stubDriver{script: script},
+				WallTimeout: 10 * time.Second,
+				IdleTimeout: 10 * time.Second,
+				OnStderrLine: func(n int) {
+					if n == 1 {
+						_ = os.WriteFile(recoveredGate, nil, 0o600)
+					}
+				},
+				OnEvent: func(ev protocol.NormalizedEvent) {
+					if ev.Kind == protocol.EventMessage {
+						_ = os.WriteFile(crashGate, nil, 0o600)
+					}
+				},
+			})
+			kind, retry := protocol.ClassifyFailure(res.ExecStatus, "codex", res.ErrorMessage)
+			if res.ExecStatus != protocol.ExecCrashed || kind != protocol.FailureProcessCrashed || retry == nil || !*retry {
+				t.Fatalf("expected process_crashed (retryable=true) after recovery, got status=%s kind=%s retry=%v err=%q",
+					res.ExecStatus, kind, retry, res.ErrorMessage)
 			}
-		},
-		OnEvent: func(ev protocol.NormalizedEvent) {
-			if ev.Kind == protocol.EventMessage {
-				_ = os.WriteFile(crashGate, nil, 0o600)
+			if strings.Contains(res.ErrorMessage, "violates our usage policy") {
+				t.Fatalf("stale pre-recovery policy phrase leaked into post-recovery error: %q", res.ErrorMessage)
 			}
-		},
-	})
-	kind, retry := protocol.ClassifyFailure(res.ExecStatus, "codex", res.ErrorMessage)
-	if res.ExecStatus != protocol.ExecCrashed || kind != protocol.FailureProcessCrashed || retry == nil || !*retry {
-		t.Fatalf("expected process_crashed (retryable=true) after recovery, got status=%s kind=%s retry=%v err=%q",
-			res.ExecStatus, kind, retry, res.ErrorMessage)
-	}
-	if !strings.Contains(res.ErrorMessage, "FATAL: unrelated OOM crash") {
-		t.Fatalf("expected unrelated crash tail preserved, got %q", res.ErrorMessage)
+			if !strings.Contains(res.ErrorMessage, tc.wantTail) {
+				t.Fatalf("expected post-recovery crash tail %q preserved, got %q", tc.wantTail, res.ErrorMessage)
+			}
+		})
 	}
 }

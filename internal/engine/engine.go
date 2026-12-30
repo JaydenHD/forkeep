@@ -1148,18 +1148,18 @@ func appendRecentAction(existing []string, rawText string) []string {
 	return out
 }
 
-func (e *Engine) isDispatchWriterActive(dispatchID string) bool {
+func (e *Engine) dispatchWriterDone(dispatchID string) <-chan struct{} {
 	e.mu.Lock()
 	ap := e.active[dispatchID]
 	e.mu.Unlock()
 	if ap == nil {
-		return false
+		return nil
 	}
 	select {
 	case <-ap.done:
-		return false
+		return nil
 	default:
-		return true
+		return ap.done
 	}
 }
 

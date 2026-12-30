@@ -335,7 +335,7 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 		activeToolCount           atomic.Int32
 		turnCompleted             atomic.Bool
 		teardownKilled            atomic.Bool
-		stderrSafetyPolicy        atomic.Bool
+		stderrTail                = byteTailBuffer{max: maxStderrTailBytes}
 		timedOutKind              string
 	)
 	recordActivity := func() { StoreMaxInt64(&lastActivityAwakeNs, int64(awakeSince())) }
@@ -439,7 +439,7 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 					terminalErr = false
 					lastErr = ""
 					fallbackErr = ""
-					stderrSafetyPolicy.Store(false)
+					stderrTail.Reset()
 				}
 			}
 		case protocol.EventError:
@@ -590,7 +590,6 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 		})
 	}()
 
-	stderrTail := byteTailBuffer{max: maxStderrTailBytes}
 	go func() {
 		defer wg.Done()
 		streamLines(&activityReader{r: stderrR, recordActivity: recordActivity}, 1024*1024, func(chunk []byte) {
@@ -599,9 +598,7 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 			}
 			_, _ = stderrTail.Write(chunk)
 		}, func(line []byte, _ bool) {
-			if !stderrSafetyPolicy.Load() && protocol.IsSafetyPolicyRejection(string(line)) {
-				stderrSafetyPolicy.Store(true)
-			}
+			stderrTail.ObserveLine(line)
 			n := int(stderrLineCount.Add(1))
 			if p.OnStderrLine != nil {
 				p.OnStderrLine(n)
@@ -706,8 +703,10 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 			}
 		}
 	}
-	stderrJoined := strings.TrimSpace(stderrTail.String())
-	stderrTruncated := stderrTail.truncated
+	stderrRaw, stderrTruncated, stderrSafetyPolicy := stderrTail.Snapshot()
+	stderrJoined := strings.TrimSpace(stderrRaw)
+	var errorFromStderr bool
+	var stderrErrorHead string
 	switch {
 	case ctx.Err() != nil:
 		result.ExecStatus = protocol.ExecStopped
@@ -718,7 +717,7 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 			result.ErrorMessage = "process terminated after teardown grace period following completed turn"
 		} else if terminalErr {
 			result.ExecStatus = protocol.ExecTimedOut
-			result.ErrorMessage = formatTimeoutWithError("worker exceeded teardown grace period", lastErr, fallbackErr, stderrJoined, stderrTruncated)
+			result.ErrorMessage, stderrErrorHead, errorFromStderr = formatTimeoutWithError("worker exceeded teardown grace period", lastErr, fallbackErr, stderrJoined, stderrTruncated)
 		} else {
 			result.ExecStatus = protocol.ExecTimedOut
 			result.ErrorMessage = "worker exceeded teardown grace period without final message"
@@ -729,7 +728,7 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 			result.ErrorMessage = fmt.Sprintf("completed turn preserved after %s timeout during exit teardown", timedOutKind)
 		} else if terminalErr {
 			result.ExecStatus = protocol.ExecTimedOut
-			result.ErrorMessage = formatTimeoutWithError(fmt.Sprintf("worker exceeded %s timeout", timedOutKind), lastErr, fallbackErr, stderrJoined, stderrTruncated)
+			result.ErrorMessage, stderrErrorHead, errorFromStderr = formatTimeoutWithError(fmt.Sprintf("worker exceeded %s timeout", timedOutKind), lastErr, fallbackErr, stderrJoined, stderrTruncated)
 		} else {
 			result.ExecStatus = protocol.ExecTimedOut
 			result.ErrorMessage = fmt.Sprintf("worker exceeded %s timeout", timedOutKind)
@@ -740,7 +739,12 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 		if waitErr != nil {
 			fallback = TruncateSummary(waitErr.Error())
 		}
-		result.ErrorMessage = cmp.Or(result.ErrorMessage, truncateStderrTail(stderrJoined, stderrTruncated), TruncateSummary(fallbackErr), fallback)
+		if result.ErrorMessage == "" && stderrJoined != "" {
+			result.ErrorMessage = truncateStderrTail(stderrJoined, stderrTruncated)
+			errorFromStderr = true
+		} else {
+			result.ErrorMessage = cmp.Or(result.ErrorMessage, TruncateSummary(fallbackErr), fallback)
+		}
 	default:
 		if result.LastMessage == "" && result.ErrorMessage == "" && stderrJoined != "" {
 			result.ErrorMessage = truncateStderrTail(stderrJoined, stderrTruncated)
@@ -749,14 +753,20 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 			result.ErrorMessage = TruncateSummary(fmt.Sprintf("prompt stdin delivery incomplete: %v", stdinErr))
 		}
 	}
-	rawErr := cmp.Or(strings.TrimSpace(lastErr), strings.TrimSpace(stderrJoined), strings.TrimSpace(fallbackErr))
+	rawErr := cmp.Or(strings.TrimSpace(lastErr), stderrJoined, strings.TrimSpace(fallbackErr))
 	// Truncation or byte-tail eviction can remove the only policy phrase used to classify stored failures.
 	isSafetyPolicy := providerFailureKind(rawErr) == protocol.FailureSafetyPolicy ||
-		(strings.TrimSpace(lastErr) == "" && stderrSafetyPolicy.Load())
+		(strings.TrimSpace(lastErr) == "" && stderrSafetyPolicy)
 	if (result.ExecStatus == protocol.ExecCrashed || (result.ExecStatus == protocol.ExecTimedOut && terminalErr)) &&
 		isSafetyPolicy && !protocol.IsSafetyPolicyRejection(result.ErrorMessage) {
-		msg := protocol.SafetyPolicyRejectedPrefix + " " + result.ErrorMessage
-		result.ErrorMessage = truncateAtLimit(msg, summaryTruncationNotice, MaxSummaryBytes-len(summaryTruncationNotice))
+		prefix := protocol.SafetyPolicyRejectedPrefix + " "
+		if errorFromStderr {
+			head := prefix + stderrErrorHead
+			result.ErrorMessage = head + truncateStderrTailAt(stderrJoined, stderrTruncated, max(256, MaxSummaryBytes-len(head)))
+		} else {
+			msg := prefix + result.ErrorMessage
+			result.ErrorMessage = truncateAtLimit(msg, summaryTruncationNotice, MaxSummaryBytes-len(summaryTruncationNotice))
+		}
 	}
 	return result
 }
@@ -908,12 +918,16 @@ const (
 )
 
 type byteTailBuffer struct {
-	max       int
-	buf       []byte
-	truncated bool
+	mu           sync.Mutex
+	max          int
+	buf          []byte
+	truncated    bool
+	safetyPolicy bool
 }
 
 func (b *byteTailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	n := len(p)
 	if n == 0 || b.max <= 0 {
 		return n, nil
@@ -934,12 +948,31 @@ func (b *byteTailBuffer) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-func (b *byteTailBuffer) String() string {
+func (b *byteTailBuffer) ObserveLine(line []byte) {
+	if !protocol.IsSafetyPolicyRejection(string(line)) {
+		return
+	}
+	b.mu.Lock()
+	b.safetyPolicy = true
+	b.mu.Unlock()
+}
+
+func (b *byteTailBuffer) Reset() {
+	b.mu.Lock()
+	b.buf = b.buf[:0]
+	b.truncated = false
+	b.safetyPolicy = false
+	b.mu.Unlock()
+}
+
+func (b *byteTailBuffer) Snapshot() (tail string, truncated, safetyPolicy bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	data := b.buf
 	for len(data) > 0 && !utf8.RuneStart(data[0]) {
 		data = data[1:]
 	}
-	return string(data)
+	return string(data), b.truncated, b.safetyPolicy
 }
 
 func isGenericTurnFailureMessage(msg string) bool {
@@ -951,22 +984,18 @@ func isGenericTurnFailureMessage(msg string) bool {
 	}
 }
 
-func formatTimeoutWithError(prefix, lastErr, fallbackErr, stderrJoined string, stderrTruncated bool) string {
+func formatTimeoutWithError(prefix, lastErr, fallbackErr, stderrJoined string, stderrTruncated bool) (string, string, bool) {
 	if msg := strings.TrimSpace(lastErr); msg != "" {
-		return TruncateSummary(fmt.Sprintf("%s after provider error: %s", prefix, msg))
+		return TruncateSummary(fmt.Sprintf("%s after provider error: %s", prefix, msg)), "", false
 	}
 	if msg := strings.TrimSpace(stderrJoined); msg != "" {
 		head := prefix + " after provider error: "
-		limit := MaxSummaryBytes - len(head)
-		if limit < 256 {
-			limit = 256
-		}
-		return head + truncateStderrTailAt(msg, stderrTruncated, limit)
+		return head + truncateStderrTailAt(msg, stderrTruncated, max(256, MaxSummaryBytes-len(head))), head, true
 	}
 	if msg := strings.TrimSpace(fallbackErr); msg != "" {
-		return TruncateSummary(fmt.Sprintf("%s after provider error: %s", prefix, msg))
+		return TruncateSummary(fmt.Sprintf("%s after provider error: %s", prefix, msg)), "", false
 	}
-	return prefix + " after provider error"
+	return prefix + " after provider error", "", false
 }
 
 func TruncateSummary(s string) string {

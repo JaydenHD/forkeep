@@ -226,7 +226,7 @@ func Serve(ctx context.Context, paths config.Paths) error {
 		tick := time.NewTicker(time.Second)
 		defer tick.Stop()
 		for {
-			page, err := eng.Logs(r.Context(), req)
+			page, writerDone, err := eng.ReplayLogs(r.Context(), req)
 			if err != nil {
 				if req.Cursor == 0 {
 					writeErr(w, err)
@@ -246,7 +246,7 @@ func Serve(ctx context.Context, paths config.Paths) error {
 			if page.HasMore {
 				continue
 			}
-			if !follow || (page.ExecStatus.IsTerminal() && !page.IncompleteTail) {
+			if !follow || (page.ExecStatus.IsTerminal() && writerDone == nil && !page.IncompleteTail) {
 				return
 			}
 		live:
@@ -254,6 +254,8 @@ func Serve(ctx context.Context, paths config.Paths) error {
 				select {
 				case <-r.Context().Done():
 					return
+				case <-writerDone:
+					break live
 				case <-tick.C:
 					break live
 				case ev := <-sub:

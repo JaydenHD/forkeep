@@ -381,18 +381,31 @@ func truncateLogEventForBudget(ev protocol.NormalizedEvent, budget int) protocol
 }
 
 func (e *Engine) Logs(ctx context.Context, req protocol.LogsRequest) (protocol.LogsResponse, error) {
+	resp, _, err := e.readLogs(ctx, req, defaultLogsPageMaxBytes)
+	return resp, err
+}
+
+// ReplayLogs pages normalized events for live-follow replay without applying
+// the paged preview byte budget, and returns the active writer's done channel
+// sampled before reading disk so callers can wait for writer closure before
+// draining final events.
+func (e *Engine) ReplayLogs(ctx context.Context, req protocol.LogsRequest) (protocol.LogsResponse, <-chan struct{}, error) {
+	return e.readLogs(ctx, req, 0)
+}
+
+func (e *Engine) readLogs(ctx context.Context, req protocol.LogsRequest, maxPageBytes int) (protocol.LogsResponse, <-chan struct{}, error) {
 	if req.Raw && req.Stderr {
-		return protocol.LogsResponse{}, &protocol.ErrorBody{
+		return protocol.LogsResponse{}, nil, &protocol.ErrorBody{
 			Code:    "invalid_argument",
 			Message: "--raw and --stderr cannot be combined.",
 		}
 	}
 	d, err := e.store.GetDispatch(ctx, req.DispatchID)
 	if errors.Is(err, store.ErrNotFound) {
-		return protocol.LogsResponse{}, notFoundErr("dispatch", req.DispatchID)
+		return protocol.LogsResponse{}, nil, notFoundErr("dispatch", req.DispatchID)
 	}
 	if err != nil {
-		return protocol.LogsResponse{}, err
+		return protocol.LogsResponse{}, nil, err
 	}
 	if req.Limit <= 0 || req.Limit > 200 {
 		req.Limit = 50
@@ -405,10 +418,13 @@ func (e *Engine) Logs(ctx context.Context, req protocol.LogsRequest) (protocol.L
 		name = "raw.stderr.log"
 	}
 	cursor := max(0, req.Cursor)
-	allowIncompleteTail := d.ExecStatus.IsTerminal() && !e.isDispatchWriterActive(d.ID)
+	// Sample writer state strictly before reading disk so writerDone == nil
+	// guarantees events.ndjson was already flushed and closed before this read.
+	writerDone := e.dispatchWriterDone(d.ID)
+	allowIncompleteTail := d.ExecStatus.IsTerminal() && writerDone == nil
 	paged, err := readPagedLines(filepath.Join(d.ArtifactDir, name), cursor, req.Limit, allowIncompleteTail)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return protocol.LogsResponse{}, &protocol.ErrorBody{Code: "read_failed", Message: err.Error()}
+		return protocol.LogsResponse{}, nil, &protocol.ErrorBody{Code: "read_failed", Message: err.Error()}
 	}
 	resp := protocol.LogsResponse{
 		DispatchID:     d.ID,
@@ -422,7 +438,7 @@ func (e *Engine) Logs(ctx context.Context, req protocol.LogsRequest) (protocol.L
 	}
 	if req.Raw || req.Stderr {
 		resp.RawLines = paged.lines
-		return resp, nil
+		return resp, writerDone, nil
 	}
 	usedBytes := 2 // JSON array brackets "[]"
 	var consumed int64
@@ -433,27 +449,29 @@ func (e *Engine) Logs(ctx context.Context, req protocol.LogsRequest) (protocol.L
 			consumed = int64(i + 1)
 			continue
 		}
-		evSize := encodedJSONSize(ev)
-		sep := 0
-		if len(resp.Events) > 0 {
-			sep = 1
-		}
-		if len(resp.Events) > 0 && usedBytes+sep+evSize > defaultLogsPageMaxBytes {
-			resp.HasMore = true
-			resp.IncompleteTail = false
-			break
-		}
-		if usedBytes+evSize > defaultLogsPageMaxBytes {
-			ev = truncateLogEventForBudget(ev, defaultLogsPageMaxBytes-usedBytes)
-			evSize = encodedJSONSize(ev)
-			resp.PreviewTruncated = true
+		if maxPageBytes > 0 {
+			evSize := encodedJSONSize(ev)
+			sep := 0
+			if len(resp.Events) > 0 {
+				sep = 1
+			}
+			if len(resp.Events) > 0 && usedBytes+sep+evSize > maxPageBytes {
+				resp.HasMore = true
+				resp.IncompleteTail = false
+				break
+			}
+			if usedBytes+evSize > maxPageBytes {
+				ev = truncateLogEventForBudget(ev, maxPageBytes-usedBytes)
+				evSize = encodedJSONSize(ev)
+				resp.PreviewTruncated = true
+			}
+			usedBytes += sep + evSize
 		}
 		resp.Events = append(resp.Events, ev)
-		usedBytes += sep + evSize
 		consumed = int64(i + 1)
 	}
 	resp.NextCursor = cursor + consumed
-	return resp, nil
+	return resp, writerDone, nil
 }
 
 func (e *Engine) Diff(ctx context.Context, req protocol.DiffRequest) (protocol.DiffResponse, error) {
