@@ -1064,10 +1064,6 @@ func CollapseAndTruncateUTF8(s string, maxBytes int) string {
 	return b.String()[:cutLen] + ellipsis
 }
 
-func truncateStderr(s string) string {
-	return truncateStderrTail(s, false)
-}
-
 func truncateStderrTail(s string, preTruncated bool) string {
 	return truncateStderrTailAt(s, preTruncated, MaxSummaryBytes)
 }

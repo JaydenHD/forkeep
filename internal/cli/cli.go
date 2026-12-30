@@ -264,6 +264,11 @@ func (f *singleStringFlag) Set(v string) error {
 	return nil
 }
 
+// unconfirmedStopNextSteps is a temporary compatibility shim for daemons older
+// than v0.2.0 whose /v1/stop response omits next_steps when confirmed=false.
+// Retirement condition: remove this helper and the fallback in stop() once the
+// minimum supported daemon version is >= v0.2.0 (where engine.stopLocked always
+// populates StopResponse.NextSteps).
 func unconfirmedStopNextSteps(dispatchID, taskID string) []string {
 	check := "Inspect task and process status with `forkeep ps --json` before reusing the workspace or closing the task."
 	if taskID != "" {
@@ -287,6 +292,8 @@ func (c *command) stop() int {
 	if err := c.client.Call(context.Background(), "/v1/stop", &req, &resp); err != nil {
 		return c.fail(err)
 	}
+	// Compatibility fallback for pre-v0.2.0 daemons that do not populate NextSteps.
+	// Remove alongside unconfirmedStopNextSteps once minimum supported daemon >= v0.2.0.
 	if !resp.Confirmed && len(resp.NextSteps) == 0 {
 		resp.NextSteps = unconfirmedStopNextSteps(resp.DispatchID, resp.TaskID)
 	}

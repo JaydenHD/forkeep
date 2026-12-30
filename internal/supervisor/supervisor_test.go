@@ -74,7 +74,7 @@ func TestTruncateSummaryPreservesValidUTF8(t *testing.T) {
 	if !utf8.ValidString(got) || !strings.Contains(got, "truncated at 4 KiB") || !strings.Contains(got, "final_message_path") {
 		t.Fatalf("expected valid UTF-8 truncated summary, valid=%v got=%q", utf8.ValidString(got), got[max(0, len(got)-120):])
 	}
-	gotStderr := truncateStderr(input)
+	gotStderr := truncateStderrTail(input, false)
 	if !utf8.ValidString(gotStderr) || !strings.Contains(gotStderr, "truncated at 4 KiB") ||
 		!strings.Contains(gotStderr, "raw.stderr.log") || strings.Contains(gotStderr, "final_message_path") {
 		t.Fatalf("expected valid UTF-8 truncated stderr pointing to raw.stderr.log, valid=%v got=%q", utf8.ValidString(gotStderr), gotStderr[max(0, len(gotStderr)-120):])
