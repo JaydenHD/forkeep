@@ -347,7 +347,7 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 	)
 	nowUnix := p.nowUnix
 	if nowUnix == nil {
-		nowUnix = time.Now().Unix
+		nowUnix = func() int64 { return time.Now().Unix() }
 	}
 	var lastActivityReportSec atomic.Int64
 	recordAwakeActivity := func() { StoreMaxInt64(&lastActivityAwakeNs, int64(awakeSince())) }

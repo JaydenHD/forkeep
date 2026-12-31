@@ -1511,4 +1511,71 @@ printf 'err1\n' >&2
 	if evBytes, err := os.ReadFile(filepath.Join(artDir, "events.ndjson")); err != nil || len(evBytes) != 0 {
 		t.Fatalf("expected empty events.ndjson for unparsed streams, got %q (err=%v)", string(evBytes), err)
 	}
+
+	// 3. Default wall clock (p.nowUnix == nil) resamples across Unix-second boundaries.
+	defaultGate := filepath.Join(t.TempDir(), "next")
+	activityCh := make(chan int64, 4)
+	defaultArtDir := t.TempDir()
+	defaultWorkDir := t.TempDir()
+	defaultScript := fmt.Sprintf(`
+printf 'tick1\n'
+while [ ! -f %q ]; do sleep 0.01; done
+printf 'tick2\n'
+`, defaultGate)
+	runCtx, cancel := context.WithCancel(context.Background())
+	var resDefault RunResult
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		resDefault = Run(runCtx, RunParams{
+			ArtifactDir: defaultArtDir, WorkDir: defaultWorkDir, WallTimeout: 10 * time.Second,
+			OnActivity: func(ts int64) {
+				select {
+				case activityCh <- ts:
+				default:
+				}
+			},
+			Driver: stubDriver{
+				script: defaultScript,
+				parse:  func([]byte) []protocol.NormalizedEvent { return nil },
+			},
+		})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		_ = os.WriteFile(defaultGate, []byte("cleanup"), 0o600)
+		<-runDone
+	})
+
+	var firstTS int64
+	select {
+	case firstTS = <-activityCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for first default-clock OnActivity")
+	}
+	for time.Now().Unix() <= firstTS {
+		time.Sleep(max(10*time.Millisecond, time.Until(time.Unix(firstTS+1, 20*int64(time.Millisecond)))))
+	}
+	if err := os.WriteFile(defaultGate, []byte("go"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-runDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for default-clock run to exit")
+	}
+	if resDefault.ExecStatus != protocol.ExecCompleted || !resDefault.HasStarted {
+		t.Fatalf("expected default-clock run to complete cleanly, got %+v", resDefault)
+	}
+	select {
+	case secondTS := <-activityCh:
+		if secondTS <= firstTS {
+			t.Fatalf("expected second default-clock OnActivity > %d, got %d", firstTS, secondTS)
+		}
+	default:
+		t.Fatalf("expected second default-clock OnActivity after Unix second advanced past %d", firstTS)
+	}
+	if evBytes, err := os.ReadFile(filepath.Join(defaultArtDir, "events.ndjson")); err != nil || len(evBytes) != 0 {
+		t.Fatalf("expected empty events.ndjson for default-clock unparsed stream, got %q (err=%v)", string(evBytes), err)
+	}
 }
