@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -1419,5 +1420,95 @@ func TestBuildWorkerPromptContract(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("BuildWorkerPrompt missing %q in:\n%s", want, got)
 		}
+	}
+}
+
+func TestRunOnActivityThrottlingAndRawStreams(t *testing.T) {
+	// 1. Silent process produces no OnActivity callbacks.
+	var silentCalls atomic.Int32
+	resSilent := Run(context.Background(), RunParams{
+		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), WallTimeout: 5 * time.Second,
+		nowUnix:    func() int64 { return 500 },
+		OnActivity: func(int64) { silentCalls.Add(1) },
+		Driver:     stubDriver{script: "exit 0"},
+	})
+	if resSilent.ExecStatus != protocol.ExecCompleted || !resSilent.HasStarted {
+		t.Fatalf("expected silent exit to complete cleanly, got %+v", resSilent)
+	}
+	if got := silentCalls.Load(); got != 0 {
+		t.Fatalf("silent exit triggered OnActivity %d times, want 0", got)
+	}
+
+	// 2. Unparsed raw stdout and stderr streams report throttled, strictly monotonic activity
+	// (covering non-positive, same-second, regressed, and advancing timestamps).
+	gateDir := t.TempDir()
+	g1 := filepath.Join(gateDir, "g1")
+	g2 := filepath.Join(gateDir, "g2")
+	g3 := filepath.Join(gateDir, "g3")
+	g4 := filepath.Join(gateDir, "g4")
+	g5 := filepath.Join(gateDir, "g5")
+	var clock atomic.Int64
+	clock.Store(0)
+	var mu sync.Mutex
+	var reported []int64
+	script := fmt.Sprintf(`
+printf 'raw0\n'
+while [ ! -f %q ]; do sleep 0.01; done
+printf 'raw1\n'
+while [ ! -f %q ]; do sleep 0.01; done
+printf 'raw2\n'
+while [ ! -f %q ]; do sleep 0.01; done
+printf 'raw3\n'
+while [ ! -f %q ]; do sleep 0.01; done
+printf 'raw4\n'
+while [ ! -f %q ]; do sleep 0.01; done
+printf 'err1\n' >&2
+`, g1, g2, g3, g4, g5)
+	artDir := t.TempDir()
+	resStream := Run(context.Background(), RunParams{
+		ArtifactDir: artDir, WorkDir: t.TempDir(), WallTimeout: 5 * time.Second,
+		nowUnix: clock.Load,
+		OnActivity: func(ts int64) {
+			mu.Lock()
+			reported = append(reported, ts)
+			mu.Unlock()
+		},
+		Driver: stubDriver{
+			script: script,
+			parse: func(line []byte) []protocol.NormalizedEvent {
+				switch string(line) {
+				case "raw0":
+					// Non-positive timestamp (0) must be ignored; advance to 500 for raw1.
+					clock.Store(500)
+					_ = os.WriteFile(g1, []byte("ok"), 0o600)
+				case "raw1":
+					// Keep clock at 500 so raw2 exercises same-second throttling.
+					_ = os.WriteFile(g2, []byte("ok"), 0o600)
+				case "raw2":
+					// Regressed timestamp (499 < 500) must also be throttled.
+					clock.Store(499)
+					_ = os.WriteFile(g3, []byte("ok"), 0o600)
+				case "raw3":
+					clock.Store(501)
+					_ = os.WriteFile(g4, []byte("ok"), 0o600)
+				case "raw4":
+					clock.Store(502)
+					_ = os.WriteFile(g5, []byte("ok"), 0o600)
+				}
+				return nil
+			},
+		},
+	})
+	if resStream.ExecStatus != protocol.ExecCompleted || !resStream.HasStarted {
+		t.Fatalf("expected raw stream run to complete cleanly, got %+v", resStream)
+	}
+	mu.Lock()
+	got := slices.Clone(reported)
+	mu.Unlock()
+	if !slices.Equal(got, []int64{500, 501, 502}) {
+		t.Fatalf("OnActivity timestamps = %v, want [500 501 502]", got)
+	}
+	if evBytes, err := os.ReadFile(filepath.Join(artDir, "events.ndjson")); err != nil || len(evBytes) != 0 {
+		t.Fatalf("expected empty events.ndjson for unparsed streams, got %q (err=%v)", string(evBytes), err)
 	}
 }

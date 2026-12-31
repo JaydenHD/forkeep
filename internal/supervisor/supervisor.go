@@ -55,11 +55,15 @@ type RunParams struct {
 	pipeGraceTimeout   time.Duration
 	pipeDrainTimeout   time.Duration
 	awakeSince         func() time.Duration
+	nowUnix            func() int64
 	OnStarted          func(pid, pgid int)
 	OnSessionBound     func(sessionID string)
 	OnEvent            func(ev protocol.NormalizedEvent)
-	OnStderrLine       func(total int)
-	OnStallWarning     func(total int)
+	// OnActivity reports Unix-second process I/O or tool-completion activity
+	// (throttled to at most once per second; may be called concurrently and out of order).
+	OnActivity     func(unixSec int64)
+	OnStderrLine   func(total int)
+	OnStallWarning func(total int)
 
 	// LogWriter receives supervisor lifecycle logs, including the exit summary, and defaults to os.Stderr.
 	// Callers sharing a writer across concurrent Run calls must ensure it is safe for concurrent use.
@@ -341,8 +345,29 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 		stderrTail                = byteTailBuffer{max: maxStderrTailBytes}
 		timedOutKind              string
 	)
-	recordActivity := func() { StoreMaxInt64(&lastActivityAwakeNs, int64(awakeSince())) }
-	recordActivity()
+	nowUnix := p.nowUnix
+	if nowUnix == nil {
+		nowUnix = time.Now().Unix
+	}
+	var lastActivityReportSec atomic.Int64
+	recordAwakeActivity := func() { StoreMaxInt64(&lastActivityAwakeNs, int64(awakeSince())) }
+	recordActivity := func() {
+		recordAwakeActivity()
+		if p.OnActivity == nil {
+			return
+		}
+		nowSec := nowUnix()
+		if nowSec <= 0 {
+			return
+		}
+		for prev := lastActivityReportSec.Load(); nowSec > prev; prev = lastActivityReportSec.Load() {
+			if lastActivityReportSec.CompareAndSwap(prev, nowSec) {
+				p.OnActivity(nowSec)
+				return
+			}
+		}
+	}
+	recordAwakeActivity()
 	turnDoneCh := make(chan struct{})
 	var turnDoneOnce sync.Once
 
