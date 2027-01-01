@@ -502,7 +502,8 @@ func TestDispatchActivityTracksRawStreaming(t *testing.T) {
 	now := time.Now().Unix()
 	stale := now - 120
 	artDir := t.TempDir()
-	release := filepath.Join(t.TempDir(), "release")
+	release := filepath.Join(artDir, "release")
+	eventsPath := filepath.Join(artDir, "events.ndjson")
 
 	task := protocol.Task{ID: "task_stream", RepoRoot: repo, Status: protocol.TaskRunning, Mode: protocol.ModeReadonly, ActiveDispatchID: "disp_stream", WorktreePath: repo}
 	d := protocol.Dispatch{ID: task.ActiveDispatchID, TaskID: task.ID, ExecStatus: protocol.ExecRunning, StartedAt: stale, LastActivityAt: stale, ArtifactDir: artDir}
@@ -522,19 +523,18 @@ printf '{"type":"msg","text":"done","ts":%d}\n'
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if snap, active := eng.activeSnapshot(d.ID); active && snap.lastActivityAt >= now-2 {
+		snap, active := eng.activeSnapshot(d.ID)
+		if active && snap.lastActivityAt >= now-2 {
 			break
 		}
 		if time.Now().After(deadline) {
-			snap, active := eng.activeSnapshot(d.ID)
 			t.Fatalf("timed out waiting for raw stream activity update: active=%v lastActivityAt=%d (stale=%d)", active, snap.lastActivityAt, stale)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	// Verify no normalized events were emitted yet, while ps and live wait see fresh activity.
-	if evBytes, err := os.ReadFile(filepath.Join(artDir, "events.ndjson")); err != nil || len(evBytes) != 0 {
-		t.Fatalf("expected no normalized events during raw streaming, got %q (err=%v)", string(evBytes), err)
+	if data, err := os.ReadFile(eventsPath); err != nil || len(data) != 0 {
+		t.Fatalf("expected no events during raw streaming, got %q (err=%v)", data, err)
 	}
 	ps, err := eng.PS(ctx, repo, true, false, 0)
 	if err != nil || len(ps.Tasks) != 1 || ps.Tasks[0].LatestDispatch == nil || ps.Tasks[0].LatestDispatch.LastActivityAt < now-2 {
@@ -555,6 +555,15 @@ printf '{"type":"msg","text":"done","ts":%d}\n'
 	got, err := eng.store.GetDispatch(ctx, d.ID)
 	if err != nil || got.LastActivityAt < now-2 {
 		t.Fatalf("expected persisted LastActivityAt >= %d, got %+v (err=%v)", now-2, got, err)
+	}
+	// Activity can precede parsing. Decode the entire file to rule out extra events.
+	data, err := os.ReadFile(eventsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ev protocol.NormalizedEvent
+	if err := json.Unmarshal(data, &ev); err != nil || ev.Kind != protocol.EventMessage || ev.Text != "done" || ev.Timestamp != stale {
+		t.Fatalf("expected only the final message, got %q (err=%v)", data, err)
 	}
 }
 

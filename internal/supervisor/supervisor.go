@@ -356,15 +356,8 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 		if p.OnActivity == nil {
 			return
 		}
-		nowSec := nowUnix()
-		if nowSec <= 0 {
-			return
-		}
-		for prev := lastActivityReportSec.Load(); nowSec > prev; prev = lastActivityReportSec.Load() {
-			if lastActivityReportSec.CompareAndSwap(prev, nowSec) {
-				p.OnActivity(nowSec)
-				return
-			}
+		if nowSec := nowUnix(); StoreMaxInt64(&lastActivityReportSec, nowSec) {
+			p.OnActivity(nowSec)
 		}
 	}
 	recordAwakeActivity()
@@ -828,14 +821,14 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 	return result
 }
 
-// StoreMaxInt64 atomically updates dst to max(*dst, value).
-// Concurrent pipe reads and tool completions can publish timestamps out of order.
-func StoreMaxInt64(dst *atomic.Int64, value int64) {
+// StoreMaxInt64 reports whether it atomically increased dst to value.
+func StoreMaxInt64(dst *atomic.Int64, value int64) bool {
 	for old := dst.Load(); old < value; old = dst.Load() {
 		if dst.CompareAndSwap(old, value) {
-			return
+			return true
 		}
 	}
+	return false
 }
 
 type activityReader struct {

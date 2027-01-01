@@ -446,10 +446,18 @@ func TestRunStallWarningOncePerIdleWindow(t *testing.T) {
 
 func TestStoreMaxInt64(t *testing.T) {
 	var last atomic.Int64
-	StoreMaxInt64(&last, 10)
-	StoreMaxInt64(&last, 5)
-	if got := last.Load(); got != 10 {
-		t.Fatalf("out-of-order activity: got %d, want 10", got)
+	for _, tc := range []struct {
+		value   int64
+		updated bool
+		want    int64
+	}{
+		{0, false, 0}, {-1, false, 0}, {10, true, 10},
+		{10, false, 10}, {5, false, 10}, {15, true, 15},
+	} {
+		updated := StoreMaxInt64(&last, tc.value)
+		if got := last.Load(); updated != tc.updated || got != tc.want {
+			t.Fatalf("StoreMaxInt64(%d): updated=%t value=%d, want %t, %d", tc.value, updated, got, tc.updated, tc.want)
+		}
 	}
 }
 
@@ -1424,158 +1432,81 @@ func TestBuildWorkerPromptContract(t *testing.T) {
 }
 
 func TestRunOnActivityThrottlingAndRawStreams(t *testing.T) {
-	// 1. Silent process produces no OnActivity callbacks.
-	var silentCalls atomic.Int32
-	resSilent := Run(context.Background(), RunParams{
-		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), WallTimeout: 5 * time.Second,
-		nowUnix:    func() int64 { return 500 },
-		OnActivity: func(int64) { silentCalls.Add(1) },
-		Driver:     stubDriver{script: "exit 0"},
-	})
-	if resSilent.ExecStatus != protocol.ExecCompleted || !resSilent.HasStarted {
-		t.Fatalf("expected silent exit to complete cleanly, got %+v", resSilent)
-	}
-	if got := silentCalls.Load(); got != 0 {
-		t.Fatalf("silent exit triggered OnActivity %d times, want 0", got)
-	}
+	t.Parallel()
 
-	// 2. Unparsed raw stdout and stderr streams report throttled, strictly monotonic activity
-	// (covering non-positive, same-second, regressed, and advancing timestamps).
-	gateDir := t.TempDir()
-	g1 := filepath.Join(gateDir, "g1")
-	g2 := filepath.Join(gateDir, "g2")
-	g3 := filepath.Join(gateDir, "g3")
-	g4 := filepath.Join(gateDir, "g4")
-	g5 := filepath.Join(gateDir, "g5")
-	var clock atomic.Int64
-	clock.Store(0)
-	var mu sync.Mutex
-	var reported []int64
-	script := fmt.Sprintf(`
-printf 'raw0\n'
-while [ ! -f %q ]; do sleep 0.01; done
-printf 'raw1\n'
-while [ ! -f %q ]; do sleep 0.01; done
-printf 'raw2\n'
-while [ ! -f %q ]; do sleep 0.01; done
-printf 'raw3\n'
-while [ ! -f %q ]; do sleep 0.01; done
-printf 'raw4\n'
-while [ ! -f %q ]; do sleep 0.01; done
-printf 'err1\n' >&2
-`, g1, g2, g3, g4, g5)
-	artDir := t.TempDir()
-	resStream := Run(context.Background(), RunParams{
-		ArtifactDir: artDir, WorkDir: t.TempDir(), WallTimeout: 5 * time.Second,
-		nowUnix: clock.Load,
-		OnActivity: func(ts int64) {
-			mu.Lock()
-			reported = append(reported, ts)
-			mu.Unlock()
-		},
-		Driver: stubDriver{
-			script: script,
-			parse: func(line []byte) []protocol.NormalizedEvent {
-				switch string(line) {
-				case "raw0":
-					// Non-positive timestamp (0) must be ignored; advance to 500 for raw1.
-					clock.Store(500)
-					_ = os.WriteFile(g1, []byte("ok"), 0o600)
-				case "raw1":
-					// Keep clock at 500 so raw2 exercises same-second throttling.
-					_ = os.WriteFile(g2, []byte("ok"), 0o600)
-				case "raw2":
-					// Regressed timestamp (499 < 500) must also be throttled.
-					clock.Store(499)
-					_ = os.WriteFile(g3, []byte("ok"), 0o600)
-				case "raw3":
-					clock.Store(501)
-					_ = os.WriteFile(g4, []byte("ok"), 0o600)
-				case "raw4":
-					clock.Store(502)
-					_ = os.WriteFile(g5, []byte("ok"), 0o600)
+	run := func(script string, nowUnix func() int64, onLine func(workDir, line string)) []int64 {
+		t.Helper()
+		artDir, workDir := t.TempDir(), t.TempDir()
+		var mu sync.Mutex
+		var reported []int64
+		res := Run(context.Background(), RunParams{
+			ArtifactDir: artDir, WorkDir: workDir, WallTimeout: 5 * time.Second,
+			nowUnix: nowUnix,
+			OnActivity: func(ts int64) {
+				mu.Lock()
+				reported = append(reported, ts)
+				mu.Unlock()
+			},
+			Driver: stubDriver{script: script, parse: func(line []byte) []protocol.NormalizedEvent {
+				if onLine != nil {
+					onLine(workDir, string(line))
 				}
 				return nil
-			},
-		},
-	})
-	if resStream.ExecStatus != protocol.ExecCompleted || !resStream.HasStarted {
-		t.Fatalf("expected raw stream run to complete cleanly, got %+v", resStream)
+			}},
+		})
+		if res.ExecStatus != protocol.ExecCompleted || !res.HasStarted {
+			t.Fatalf("expected clean exit, got %+v", res)
+		}
+		if data, err := os.ReadFile(filepath.Join(artDir, "events.ndjson")); err != nil || len(data) != 0 {
+			t.Fatalf("expected empty events.ndjson, got %q (err=%v)", data, err)
+		}
+		return reported
 	}
-	mu.Lock()
-	got := slices.Clone(reported)
-	mu.Unlock()
+	release := func(workDir, line string) {
+		if err := os.WriteFile(filepath.Join(workDir, line), nil, 0o600); err != nil {
+			t.Errorf("release %s: %v", line, err)
+		}
+	}
+
+	if got := run("exit 0", func() int64 { return 500 }, nil); len(got) != 0 {
+		t.Fatalf("silent exit reported activity: %v", got)
+	}
+
+	// Each read samples the clock before parsing advances it for the next read.
+	var clock atomic.Int64
+	next := map[string]int64{"raw0": 500, "raw1": 500, "raw2": 499, "raw3": 501, "raw4": 502}
+	got := run(`
+for line in raw0 raw1 raw2 raw3 raw4; do
+    echo "$line"
+    while [ ! -f "$line" ]; do sleep 0.01; done
+done
+echo err1 >&2
+`, clock.Load, func(workDir, line string) {
+		clock.Store(next[line])
+		release(workDir, line)
+	})
 	if !slices.Equal(got, []int64{500, 501, 502}) {
 		t.Fatalf("OnActivity timestamps = %v, want [500 501 502]", got)
 	}
-	if evBytes, err := os.ReadFile(filepath.Join(artDir, "events.ndjson")); err != nil || len(evBytes) != 0 {
-		t.Fatalf("expected empty events.ndjson for unparsed streams, got %q (err=%v)", string(evBytes), err)
-	}
 
-	// 3. Default wall clock (p.nowUnix == nil) resamples across Unix-second boundaries.
-	defaultGate := filepath.Join(t.TempDir(), "next")
-	activityCh := make(chan int64, 4)
-	defaultArtDir := t.TempDir()
-	defaultWorkDir := t.TempDir()
-	defaultScript := fmt.Sprintf(`
-printf 'tick1\n'
-while [ ! -f %q ]; do sleep 0.01; done
-printf 'tick2\n'
-`, defaultGate)
-	runCtx, cancel := context.WithCancel(context.Background())
-	var resDefault RunResult
-	runDone := make(chan struct{})
-	go func() {
-		defer close(runDone)
-		resDefault = Run(runCtx, RunParams{
-			ArtifactDir: defaultArtDir, WorkDir: defaultWorkDir, WallTimeout: 10 * time.Second,
-			OnActivity: func(ts int64) {
-				select {
-				case activityCh <- ts:
-				default:
-				}
-			},
-			Driver: stubDriver{
-				script: defaultScript,
-				parse:  func([]byte) []protocol.NormalizedEvent { return nil },
-			},
-		})
-	}()
-	t.Cleanup(func() {
-		cancel()
-		_ = os.WriteFile(defaultGate, []byte("cleanup"), 0o600)
-		<-runDone
-	})
-
-	var firstTS int64
-	select {
-	case firstTS = <-activityCh:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for first default-clock OnActivity")
-	}
-	for time.Now().Unix() <= firstTS {
-		time.Sleep(max(10*time.Millisecond, time.Until(time.Unix(firstTS+1, 20*int64(time.Millisecond)))))
-	}
-	if err := os.WriteFile(defaultGate, []byte("go"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-runDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for default-clock run to exit")
-	}
-	if resDefault.ExecStatus != protocol.ExecCompleted || !resDefault.HasStarted {
-		t.Fatalf("expected default-clock run to complete cleanly, got %+v", resDefault)
-	}
-	select {
-	case secondTS := <-activityCh:
-		if secondTS <= firstTS {
-			t.Fatalf("expected second default-clock OnActivity > %d, got %d", firstTS, secondTS)
+	startSec := time.Now().Unix()
+	got = run(`
+echo tick1
+while [ ! -f tick1 ]; do sleep 0.01; done
+echo tick2
+`, nil, func(workDir, line string) {
+		if line != "tick1" {
+			return
 		}
-	default:
-		t.Fatalf("expected second default-clock OnActivity after Unix second advanced past %d", firstTS)
-	}
-	if evBytes, err := os.ReadFile(filepath.Join(defaultArtDir, "events.ndjson")); err != nil || len(evBytes) != 0 {
-		t.Fatalf("expected empty events.ndjson for default-clock unparsed stream, got %q (err=%v)", string(evBytes), err)
+		firstSec := time.Now().Unix()
+		for time.Now().Unix() <= firstSec {
+			delay := time.Second - time.Duration(time.Now().Nanosecond())
+			time.Sleep(min(delay+20*time.Millisecond, 1050*time.Millisecond))
+		}
+		release(workDir, line)
+	})
+	endSec := time.Now().Unix()
+	if len(got) != 2 || got[1] <= got[0] || got[0] < startSec || got[1] > endSec {
+		t.Fatalf("OnActivity timestamps = %v, want two increasing Unix seconds in [%d, %d]", got, startSec, endSec)
 	}
 }
