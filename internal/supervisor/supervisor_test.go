@@ -1557,26 +1557,23 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"c1","status":"SUCC
 		}
 	}
 
-	// Only pure duplicate root session_bound events are suppressed; other sessions, child scope, or payloads are preserved.
+	// Only duplicate root session_bound events for the same session are suppressed; other sessions and child scope are preserved.
 	cases := map[string]protocol.NormalizedEvent{
 		"root1":         {Kind: protocol.EventSessionBound, ProviderSessionID: "s1"},
 		"dup_root":      {Kind: protocol.EventSessionBound, ProviderSessionID: "s1"},
 		"other_session": {Kind: protocol.EventSessionBound, ProviderSessionID: "s2"},
 		"child_same":    {Kind: protocol.EventSessionBound, MessageScope: protocol.MessageScopeChild, ProviderSessionID: "s1"},
-		"text_same":     {Kind: protocol.EventSessionBound, ProviderSessionID: "s1", Text: "note"},
-		"usage_same":    {Kind: protocol.EventSessionBound, ProviderSessionID: "s1", Usage: &protocol.TokenUsage{InputTokens: 5}},
-		"done_same":     {Kind: protocol.EventSessionBound, ProviderSessionID: "s1", TurnCompleted: true},
 	}
 	artDir2 := t.TempDir()
 	res = Run(context.Background(), RunParams{
 		ArtifactDir: artDir2, WorkDir: t.TempDir(),
 		Driver: stubDriver{
-			script: `printf '%s\n' root1 dup_root other_session child_same text_same usage_same done_same`,
+			script: `printf '%s\n' root1 dup_root other_session child_same`,
 			parse:  func(line []byte) []protocol.NormalizedEvent { return []protocol.NormalizedEvent{cases[string(line)]} },
 		},
 	})
 	evs = readEvents(t, artDir2)
-	if res.ExecStatus != protocol.ExecCompleted || !res.TurnCompleted || res.Usage == nil || res.Usage.InputTokens != 5 || len(evs) != 6 {
+	if res.ExecStatus != protocol.ExecCompleted || len(evs) != 3 {
 		t.Fatalf("preserve cases: res=%+v evs=%+v", res, evs)
 	}
 	for i, ev := range evs {

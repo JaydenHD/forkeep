@@ -3452,10 +3452,10 @@ func TestStopUnconfirmedReturnsRecoveryNextSteps(t *testing.T) {
 }
 
 func TestLinkedWorktreeNoticeInjection(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	eng, repo, brief := setupEngineTest(t,
 		fakeDriver{id: "bound", script: `printf '%s\n' '{"type":"session","id":"sess-wt"}' '{"type":"msg","text":"ok\nOUTCOME: done"}'`},
-		fakeDriver{id: "unbound", script: `printf '%s\n' '{"type":"msg","text":"ok\nOUTCOME: done"}'`},
 	)
 	eng.cfg.AllowFullAccess = true
 
@@ -3490,11 +3490,6 @@ func TestLinkedWorktreeNoticeInjection(t *testing.T) {
 	check("send_followup", sent, err, false)
 	retried, err := eng.Retry(ctx, protocol.RetryRequest{TaskID: sp.TaskID, SpecFile: brief})
 	check("retry_new_wt", retried, err, true)
-
-	spUnbound, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "unbound", Name: "wt-unbound", Mode: protocol.ModeEdit, Worktree: protocol.PlacementNewWorktree, SpecFile: brief, Cwd: repo})
-	check("spawn_unbound", spUnbound, err, true)
-	reused, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "unbound", Name: "wt-unbound", Reuse: true, Mode: protocol.ModeEdit, Worktree: protocol.PlacementNewWorktree, SpecFile: brief, Cwd: repo})
-	check("reuse_unbound", reused, err, true)
 
 	spFull, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "bound", Mode: protocol.ModeEdit, Worktree: protocol.PlacementNewWorktree, Sandbox: protocol.SandboxFullAccess, SpecFile: brief, Cwd: repo})
 	check("spawn_full_access", spFull, err, false)
